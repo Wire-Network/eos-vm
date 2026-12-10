@@ -185,6 +185,8 @@ namespace sysio { namespace vm {
       guarded_vector<uint32_t> type_aliases     = { allocator, 0 };
       guarded_vector<uint32_t> fast_functions   = { allocator, 0 };
       uint64_t                 maximum_stack    = 0;
+      /// Set only by the AArch64 JIT: the most parameters of any function it compiled or emitted a call to.
+      uint64_t                 maximum_param_count = 0;
       // If non-null, indicates that the parser encountered an error
       // that would prevent successful instantiation.  Must refer
       // to memory with static storage duration.

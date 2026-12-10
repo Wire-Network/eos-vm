@@ -12,6 +12,10 @@
 #include <sysio/vm/utils.hpp>
 #include <sysio/vm/wasm_stack.hpp>
 
+#if SYS_VM_HAS_AARCH64_JIT_BACKEND
+#   include <sysio/vm/aarch64.hpp>
+#endif
+
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
@@ -366,14 +370,7 @@ namespace sysio { namespace vm {
                std::reverse(args_raw + 0, args_raw + sizeof...(Args));
                result = call_host_function(args_raw, func_index);
             } else {
-               std::size_t maximum_stack_usage =
-                     (_mod->maximum_stack + 2 /*frame ptr + return ptr*/) * (_remaining_call_depth + 1) +
-                     sizeof...(Args) + 4 /* scratch space */;
-               if constexpr (sys_vm_has_aarch64_jit_backend) {
-                  // AArch64 JIT stores each VM stack value in a 16-byte slot to preserve ABI stack alignment.
-                  maximum_stack_usage *= 2;
-               }
-               stack_allocator alt_stack(maximum_stack_usage * sizeof(native_value));
+               stack_allocator alt_stack(native_stack_bytes(sizeof...(Args)));
                using jit_fn_type =
                      std::conditional_t<sys_vm_has_aarch64_jit_backend, native_value (*)(void*, void*, native_value*),
                                         native_value (*)(void*, void*)>;
@@ -502,6 +499,20 @@ namespace sysio { namespace vm {
       inline void set_global_f64(uint32_t index, uint64_t value) { _globals[index].value.f64 = value; }
 
     protected:
+      /// Native stack, in bytes, for generated code entered with `arg_count` arguments and running to the call-depth
+      /// limit.
+      std::size_t native_stack_bytes(std::size_t arg_count) const {
+         const std::size_t call_levels = std::size_t{ _remaining_call_depth } + 1;
+#if SYS_VM_HAS_AARCH64_JIT_BACKEND
+         (void)arg_count; // The entry arguments stay on the caller's stack.
+         return aarch64_native_stack_bytes(_mod->maximum_stack, _mod->maximum_param_count, call_levels);
+#else
+         return ((_mod->maximum_stack + 2 /*frame ptr + return ptr*/) * call_levels + arg_count +
+                 4 /* scratch space */) *
+                sizeof(native_value);
+#endif
+      }
+
       template <typename T>
       native_value transform_arg(T&& value) {
          // make sure that the garbage bits are always zero.
