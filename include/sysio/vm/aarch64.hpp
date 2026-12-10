@@ -16,6 +16,50 @@
 
 namespace sysio { namespace vm {
 
+   /// Native stack layout of the AArch64 JIT, shared by the writer and the native stack budget.
+   namespace aarch64_frame {
+      /// One operand stack slot; 16 bytes keeps SP aligned as the AArch64 ABI requires.
+      inline constexpr uint32_t operand_slot_bytes = 16;
+      /// One parameter, local, hidden frame slot or staged call argument.
+      inline constexpr uint32_t value_slot_bytes = 8;
+      /// Hidden frame slots below the locals: the context, the linear-memory base and the caller's x19.
+      inline constexpr uint32_t hidden_slot_count = 3;
+      /// The frame record: the saved frame pointer and link register.
+      inline constexpr uint32_t frame_record_bytes = 16;
+      /// Most padding one 16-byte aligned area of 8-byte slots adds.
+      inline constexpr uint32_t alignment_padding_bytes = 8;
+      /// Aligned areas per call level: the frame and the arguments staged for a call.
+      inline constexpr uint32_t aligned_areas_per_level = 2;
+      /// Allowance for the C++ frames execute_call_indirect runs between two generated frames; clang-18 for AArch64
+      /// uses at most 864 bytes for them at -O0 and 480 at -O2.
+      inline constexpr uint32_t call_indirect_frame_bytes = 2048;
+   } // namespace aarch64_frame
+
+   /**
+    * Upper bound, in bytes, on the native stack the AArch64 JIT's generated code uses across `call_levels` nested
+    * calls. Per level: the frame record, the frame's parameter, local and hidden slots, a 16-byte slot per operand,
+    * the arguments staged for a call (live until it returns) and the C++ frames of an indirect call. `maximum_stack`
+    * bounds operands plus locals per function and `maximum_param_count` bounds both the frame's parameters and its
+    * callee's, so each counts 16 bytes. Leaf C++ frames (entry, host calls, helpers) use the headroom stack_allocator
+    * adds, as on x86_64.
+    */
+   inline std::size_t aarch64_native_stack_bytes(uint64_t maximum_stack, uint64_t maximum_param_count,
+                                                 std::size_t call_levels) {
+      using namespace aarch64_frame;
+      constexpr std::size_t level_fixed_bytes = frame_record_bytes + (hidden_slot_count * value_slot_bytes) +
+                                                (aligned_areas_per_level * alignment_padding_bytes) +
+                                                call_indirect_frame_bytes;
+      std::size_t slot_count  = 0;
+      std::size_t level_bytes = 0;
+      std::size_t total_bytes = 0;
+      const bool  overflow    = __builtin_add_overflow(maximum_stack, maximum_param_count, &slot_count) ||
+                            __builtin_mul_overflow(slot_count, std::size_t{ operand_slot_bytes }, &level_bytes) ||
+                            __builtin_add_overflow(level_bytes, level_fixed_bytes, &level_bytes) ||
+                            __builtin_mul_overflow(level_bytes, call_levels, &total_bytes);
+      SYS_VM_ASSERT(!overflow, wasm_bad_alloc, "AArch64 JIT native stack size overflows");
+      return total_bytes;
+   }
+
    /**
     * Experimental AArch64 machine-code writer used to prove Apple Silicon JIT feasibility.
     *
@@ -170,12 +214,9 @@ namespace sysio { namespace vm {
 
       /// Emits a direct internal function call.
       void emit_call(const func_type& ft, uint32_t funcnum) {
-         for (uint32_t i = 0; i < ft.param_types.size(); ++i) {
-            SYS_VM_ASSERT(is_supported_value_type(ft.param_types[i]), wasm_parse_exception,
-                          "AArch64 JIT supports only scalar call parameters");
-         }
          SYS_VM_ASSERT(ft.return_count == 0 || is_supported_value_type(ft.return_type), wasm_parse_exception,
                        "AArch64 JIT supports only scalar call returns");
+         record_param_count(ft.param_types.size());
          emit_enter_call();
          if (funcnum < _module.get_imported_functions_size()) {
             emit_imported_call(ft, funcnum);
@@ -197,12 +238,9 @@ namespace sysio { namespace vm {
 
       /// Emits a checked indirect call for integer-only function signatures.
       void emit_call_indirect(const func_type& ft, uint32_t functypeidx) {
-         for (uint32_t i = 0; i < ft.param_types.size(); ++i) {
-            SYS_VM_ASSERT(is_supported_value_type(ft.param_types[i]), wasm_parse_exception,
-                          "AArch64 JIT supports only scalar call_indirect parameters");
-         }
          SYS_VM_ASSERT(ft.return_count == 0 || is_supported_value_type(ft.return_type), wasm_parse_exception,
                        "AArch64 JIT supports only scalar call_indirect returns");
+         record_param_count(ft.param_types.size());
          emit_enter_call();
          pop_x(scratch4);
          const uint32_t cleanup_bytes = stage_call_args(ft.param_types.size());
@@ -847,11 +885,6 @@ namespace sysio { namespace vm {
 
       /// Emits an AArch64 function prologue and copies integer parameters into frame slots.
       void emit_prologue(const func_type& ft, const guarded_vector<local_entry>& locals, uint32_t funcnum) {
-         for (uint32_t i = 0; i < ft.param_types.size(); ++i) {
-            SYS_VM_ASSERT(is_supported_value_type(ft.param_types[i]), wasm_parse_exception,
-                          "AArch64 JIT supports only scalar parameters");
-         }
-
          _param_count      = ft.param_types.size();
          _local_slot_count = _param_count;
          for (uint32_t i = 0; i < locals.size(); ++i) {
@@ -861,9 +894,16 @@ namespace sysio { namespace vm {
                           "AArch64 JIT local count overflow");
             _local_slot_count += locals[i].count;
          }
+         SYS_VM_ASSERT(((_local_slot_count - _param_count) & rejected_local_count_bits) == 0, wasm_parse_exception,
+                       "AArch64 JIT function has too many locals");
+         const uint64_t frame_bytes =
+               align_to_16((uint64_t{ _local_slot_count } + hidden_frame_slot_count) * local_slot_bytes);
+         SYS_VM_ASSERT(frame_bytes <= max_frame_bytes, wasm_parse_exception, "AArch64 JIT function frame is too large");
+         record_param_count(_param_count);
 
          const auto function_source_bytes = funcnum < _module.code.size() ? _module.code[funcnum].size : _source_bytes;
-         const auto local_zeroing_bytes   = static_cast<std::size_t>(_local_slot_count) * local_zeroing_code_bytes;
+         const auto local_zeroing_bytes =
+               std::min<std::size_t>(_local_slot_count, 2 * max_unrolled_slot_count) * local_zeroing_code_bytes;
          const auto function_bytes =
                std::max(initial_function_code_bytes, (function_source_bytes * function_code_size_ratio) +
                                                            local_zeroing_bytes + function_code_margin_bytes);
@@ -874,24 +914,18 @@ namespace sysio { namespace vm {
          emit_u32(0xa9bf7bfdu); // stp x29, x30, [sp, #-16]!
          emit_u32(0x910003fdu); // mov x29, sp
 
-         _context_slot              = _local_slot_count;
-         _linear_memory_slot        = _context_slot + 1;
-         _preserved_x19_slot        = _linear_memory_slot + 1;
-         const uint32_t frame_bytes = align_to_16((_local_slot_count + hidden_frame_slot_count) * local_slot_bytes);
-         if (frame_bytes) {
-            emit_sub_sp_bytes(frame_bytes);
-         }
+         _context_slot       = _local_slot_count;
+         _linear_memory_slot = _context_slot + 1;
+         _preserved_x19_slot = _linear_memory_slot + 1;
+         emit_sub_sp_bytes(static_cast<uint32_t>(frame_bytes));
 
          start_function(_code_start, funcnum + _module.get_imported_functions_size());
          store_local(_preserved_x19_slot, linear_memory_reg);
          emit_mov_x_reg(linear_memory_reg, incoming_linear_memory_reg);
          store_local(_context_slot, return_reg);
          store_local(_linear_memory_slot, linear_memory_reg);
-         for (uint32_t i = 0; i < _local_slot_count; ++i) { store_local(i, zero_reg); }
-         for (uint32_t i = 0; i < _param_count; ++i) {
-            load_arg(i, scratch0);
-            store_local(i, scratch0);
-         }
+         emit_zero_locals();
+         emit_copy_args_to_locals();
       }
 
       /// Emits an AArch64 function epilogue and return sequence.
@@ -905,8 +939,9 @@ namespace sysio { namespace vm {
          emit_u32(0xd65f03c0u); // ret
       }
 
-      /// Records the emitted native offset for the current WASM function body.
+      /// Returns the unused tail of the function's code reservation and records the function's native offset.
       void finalize(function_body& body) {
+         _allocator.reclaim(_code, _code_end - _code);
          body.jit_code_offset =
                static_cast<unsigned char*>(_code_start) - static_cast<unsigned char*>(_code_segment_base);
       }
@@ -930,10 +965,27 @@ namespace sysio { namespace vm {
       static constexpr uint32_t    zero_reg                           = 31;
       static constexpr uint32_t    stack_reg                          = 31;
       static constexpr uint32_t    return_reg                         = 0;
-      static constexpr uint32_t    local_slot_bytes                   = sizeof(native_value);
-      static constexpr uint32_t    operand_stack_slot_bytes           = 16;
-      static constexpr uint32_t    hidden_frame_slot_count            = 3;
+      static constexpr uint32_t    local_slot_bytes                   = aarch64_frame::value_slot_bytes;
+      static constexpr uint32_t    operand_stack_slot_bytes           = aarch64_frame::operand_slot_bytes;
+      static constexpr uint32_t    hidden_frame_slot_count            = aarch64_frame::hidden_slot_count;
+      /// Declared-local counts with any of these bits set are rejected, as the x86_64 JIT rejects them.
+      static constexpr uint32_t    rejected_local_count_bits          = 0xf0000000u;
+      /// Largest frame, so the frame size and every slot offset fit in 32 bits.
+      static constexpr uint64_t    max_frame_bytes                    = std::numeric_limits<uint32_t>::max();
+      /// Also the stack probe interval: below the 4 KiB minimum page size, so a probe cannot skip a guard page.
       static constexpr uint32_t    max_aligned_sp_adjustment_bytes    = 4080;
+      /// x16 and x17 (AAPCS64 IP0/IP1) hold values only within one emitted sequence: a register SP adjustment or a
+      /// slot loop. Nothing else the writer emits uses them.
+      static constexpr uint32_t    sequence_reg0                      = 16;
+      static constexpr uint32_t    sequence_reg1                      = 17;
+      /// SP adjustments up to this many bytes use imm12 chunks; larger ones go through `sequence_reg0`, so one
+      /// adjustment emits a bounded number of instructions.
+      static constexpr uint32_t    max_chunked_sp_adjustment_bytes    = 2 * max_aligned_sp_adjustment_bytes;
+      /// Slot runs (call arguments, prologue locals) up to this length are unrolled; longer runs use a loop, so the
+      /// code for one call or prologue does not grow with the parameter or local count.
+      static constexpr uint32_t    max_unrolled_slot_count            = 8;
+      /// Loop runs between timeout polls in frame setup and argument staging.
+      static constexpr uint32_t    loop_poll_interval                 = 4096;
       static constexpr uint32_t    max_scaled_unsigned_x_offset_bytes = 4095 * local_slot_bytes;
       static constexpr uint32_t    condition_eq                       = 0;
       static constexpr uint32_t    condition_ne                       = 1;
@@ -950,7 +1002,7 @@ namespace sysio { namespace vm {
       static constexpr std::size_t function_code_margin_bytes         = 1024;
       static constexpr std::size_t function_code_size_ratio           = 128;
       static constexpr std::size_t local_zeroing_code_bytes           = 32;
-      static_assert(local_slot_bytes == 8, "AArch64 JIT expects 8-byte native value slots");
+      static_assert(local_slot_bytes == sizeof(native_value), "AArch64 JIT expects native_value-sized frame slots");
       static_assert(max_aligned_sp_adjustment_bytes <= 4095, "AArch64 SP adjustment chunk must fit imm12");
       static_assert((max_aligned_sp_adjustment_bytes % 16) == 0, "AArch64 SP adjustment chunk must keep SP aligned");
 
@@ -960,7 +1012,15 @@ namespace sysio { namespace vm {
       }
 
       /// Rounds a byte count up to the next 16-byte AArch64 stack-aligned size.
-      static constexpr uint32_t align_to_16(uint32_t size) { return (size + 15u) & ~15u; }
+      template <typename T>
+      static constexpr T align_to_16(T size) {
+         return (size + T{ 15 }) & ~T{ 15 };
+      }
+
+      /// Records a parameter count of a compiled function or call target for the native stack budget.
+      void record_param_count(std::size_t param_count) {
+         _module.maximum_param_count = std::max<uint64_t>(_module.maximum_param_count, param_count);
+      }
 
       /// Throws a parse exception for an unsupported AArch64 operation.
       [[noreturn]] static void unsupported(const char* opcode) { throw wasm_parse_exception{ opcode }; }
@@ -979,6 +1039,15 @@ namespace sysio { namespace vm {
          constexpr std::size_t offset = Context::remaining_call_depth_offset();
          static_assert((offset % 4) == 0, "AArch64 JIT call-depth counter must be 4-byte aligned");
          static_assert(offset <= 4095 * 4, "AArch64 JIT call-depth counter must fit unsigned W load/store offset");
+         return static_cast<uint32_t>(offset);
+      }
+
+      /// Returns the execution-context byte offset of the timeout flag pointer.
+      static constexpr uint32_t timeout_flag_offset() {
+         constexpr std::size_t offset = Context::timeout_flag_offset();
+         static_assert((offset % local_slot_bytes) == 0, "AArch64 JIT timeout flag pointer must be 8-byte aligned");
+         static_assert(offset <= max_scaled_unsigned_x_offset_bytes,
+                       "AArch64 JIT timeout flag pointer must fit unsigned X load offset");
          return static_cast<uint32_t>(offset);
       }
 
@@ -1030,8 +1099,13 @@ namespace sysio { namespace vm {
          emit_u32(0x71000000u | (value << 10) | (src << 5) | dst);
       }
 
-      /// Emits an add-to-stack-pointer operation, splitting large adjustments into valid aligned chunks.
+      /// Emits an add-to-stack-pointer operation: aligned imm12 chunks for small adjustments, a register otherwise.
       void emit_add_sp_bytes(uint32_t byte_count) {
+         if (byte_count > max_chunked_sp_adjustment_bytes) {
+            emit_mov_x_imm(byte_count, sequence_reg0);
+            emit_add_sp_reg(sequence_reg0);
+            return;
+         }
          while (byte_count > 0) {
             const uint32_t chunk = std::min<uint32_t>(byte_count, max_aligned_sp_adjustment_bytes);
             emit_add_sp_imm(chunk);
@@ -1050,6 +1124,61 @@ namespace sysio { namespace vm {
       /// Emits a 64-bit SUB register instruction.
       void emit_sub_reg(uint32_t dst, uint32_t lhs, uint32_t rhs) {
          emit_u32(0xcb000000u | (rhs << 16) | (lhs << 5) | dst);
+      }
+
+      /// Emits ADD SP, SP, X<reg> (the extended-register form, which addresses SP).
+      void emit_add_sp_reg(uint32_t reg) { emit_u32(0x8b2063ffu | (reg << 16)); }
+
+      /// Emits a post-index X-register load: dst = [base], then base += byte_step.
+      void emit_ldr_x_post_index(uint32_t dst, uint32_t base, int32_t byte_step) {
+         emit_u32(0xf8400400u | (post_index_imm9(byte_step) << 12) | (base << 5) | dst);
+      }
+
+      /// Emits a post-index X-register store: [base] = src, then base += byte_step. src 31 stores zero.
+      void emit_str_x_post_index(uint32_t src, uint32_t base, int32_t byte_step) {
+         emit_u32(0xf8000400u | (post_index_imm9(byte_step) << 12) | (base << 5) | src);
+      }
+
+      /// Encodes a post-index byte step as the signed 9-bit immediate of a load or store.
+      static uint32_t post_index_imm9(int32_t byte_step) {
+         SYS_VM_ASSERT(byte_step >= -256 && byte_step <= 255, wasm_parse_exception,
+                       "AArch64 JIT post-index step is out of range");
+         return static_cast<uint32_t>(byte_step) & 0x1ffu;
+      }
+
+      /// Emits a loop over `count` 8-byte slots: each iteration stores the value at `sequence_reg0` (or zero when
+      /// `copy` is false) to `sequence_reg1`, then advances `sequence_reg0` by `src_step` and `sequence_reg1` by
+      /// `dst_step` bytes. The caller sets both pointers; the loop clobbers them and the registers of
+      /// emit_polled_loop.
+      void emit_slot_loop(uint32_t count, bool copy, int32_t src_step, int32_t dst_step) {
+         emit_polled_loop(count, [&]() {
+            if (copy) {
+               emit_ldr_x_post_index(scratch0, sequence_reg0, src_step);
+            }
+            emit_str_x_post_index(copy ? scratch0 : zero_reg, sequence_reg1, dst_step);
+         });
+      }
+
+      /// Emits `count` (at least 1) runs of the code `emit_run` emits, polling the timeout after every
+      /// `loop_poll_interval` runs and after the last, so a long frame setup stops at the deadline. The code size is
+      /// constant and a run costs what it did without the polls. scratch1 counts the polls left and scratch3 the runs
+      /// before the next; the poll uses scratch2 and reads the context from x0, which holds it in the prologue and
+      /// after emit_enter_call, where the loops run.
+      template <typename EmitRun>
+      void emit_polled_loop(uint32_t count, EmitRun&& emit_run) {
+         SYS_VM_ASSERT(count > 0, wasm_parse_exception, "AArch64 JIT loop needs a run");
+         const uint64_t poll_count = (uint64_t{ count } + loop_poll_interval - 1) / loop_poll_interval;
+         const uint32_t first_runs = count - static_cast<uint32_t>((poll_count - 1) * loop_poll_interval);
+         emit_mov_w_imm(static_cast<uint32_t>(poll_count), scratch1);
+         emit_mov_w_imm(first_runs, scratch3);
+         void* run = _code;
+         emit_run();
+         emit_subs_w_imm(scratch3, scratch3, 1);
+         fix_branch(emit_b_cond_placeholder(condition_ne), run);
+         emit_context_timeout_check(scratch2);
+         emit_mov_w_imm(loop_poll_interval, scratch3);
+         emit_subs_w_imm(scratch1, scratch1, 1);
+         fix_branch(emit_b_cond_placeholder(condition_ne), run);
       }
 
       /// Emits a 32-bit register compare.
@@ -1081,12 +1210,18 @@ namespace sysio { namespace vm {
       /// Emits a stack-pointer subtraction for fixed frame allocation.
       void emit_sub_sp_imm(uint32_t byte_count) { emit_sub_imm(stack_reg, stack_reg, byte_count); }
 
-      /// Emits a subtract-from-stack-pointer operation, splitting large adjustments into valid aligned chunks.
+      /// Emits a subtract-from-stack-pointer operation. Past one aligned imm12 chunk, a constant-size loop lowers SP a
+      /// chunk at a time and stores to each new SP, so the stack is touched in order and no guard page is skipped.
       void emit_sub_sp_bytes(uint32_t byte_count) {
-         while (byte_count > 0) {
-            const uint32_t chunk = std::min<uint32_t>(byte_count, max_aligned_sp_adjustment_bytes);
-            emit_sub_sp_imm(chunk);
-            byte_count -= chunk;
+         if (byte_count > max_aligned_sp_adjustment_bytes) {
+            emit_polled_loop(byte_count / max_aligned_sp_adjustment_bytes, [&]() {
+               emit_sub_sp_imm(max_aligned_sp_adjustment_bytes);
+               emit_str_x_unsigned(zero_reg, stack_reg, 0);
+            });
+            byte_count %= max_aligned_sp_adjustment_bytes;
+         }
+         if (byte_count > 0) {
+            emit_sub_sp_imm(byte_count);
          }
       }
 
@@ -1152,10 +1287,10 @@ namespace sysio { namespace vm {
 
       /// Materializes a contiguous native_value argument array from 16-byte WASM operand-stack slots.
       uint32_t stage_call_args(uint32_t param_count, call_arg_layout layout = call_arg_layout::parameter_order) {
-         SYS_VM_ASSERT(param_count <= std::numeric_limits<uint32_t>::max() / operand_stack_slot_bytes,
+         // The returned cleanup size, args_bytes + operand_bytes, must fit in 32 bits.
+         SYS_VM_ASSERT(param_count <= std::numeric_limits<uint32_t>::max() /
+                                            (operand_stack_slot_bytes + local_slot_bytes) - 1u,
                        wasm_parse_exception, "AArch64 JIT call argument stack is too large");
-         SYS_VM_ASSERT(param_count <= std::numeric_limits<uint32_t>::max() / local_slot_bytes, wasm_parse_exception,
-                       "AArch64 JIT call argument array is too large");
 
          const uint32_t args_bytes    = align_to_16(param_count * local_slot_bytes);
          const uint32_t operand_bytes = param_count * operand_stack_slot_bytes;
@@ -1163,12 +1298,24 @@ namespace sysio { namespace vm {
             emit_sub_sp_bytes(args_bytes);
          }
 
-         for (uint32_t i = 0; i < param_count; ++i) {
-            // Output slot i maps to source argument i for direct calls and to reversed host-stack order for imports.
-            const uint32_t source_arg    = layout == call_arg_layout::parameter_order ? i : (param_count - 1u - i);
-            const uint32_t source_offset = args_bytes + ((param_count - 1u - source_arg) * operand_stack_slot_bytes);
-            emit_ldr_x_stack_offset(scratch0, source_offset);
-            emit_str_x_stack_offset(scratch0, i * local_slot_bytes);
+         // Output slot i maps to source argument i for direct calls and to reversed host-stack order for imports.
+         // Source argument j sits args_bytes + (param_count - 1 - j) * operand_stack_slot_bytes above SP.
+         const bool host_order = layout == call_arg_layout::host_stack_order;
+         if (param_count <= max_unrolled_slot_count) {
+            for (uint32_t i = 0; i < param_count; ++i) {
+               const uint32_t source_arg    = host_order ? (param_count - 1u - i) : i;
+               const uint32_t source_offset = args_bytes + ((param_count - 1u - source_arg) * operand_stack_slot_bytes);
+               emit_ldr_x_stack_offset(scratch0, source_offset);
+               emit_str_x_stack_offset(scratch0, i * local_slot_bytes);
+            }
+         } else {
+            const uint32_t first_source_offset =
+                  host_order ? args_bytes : args_bytes + ((param_count - 1u) * operand_stack_slot_bytes);
+            const int32_t source_step = host_order ? static_cast<int32_t>(operand_stack_slot_bytes)
+                                                   : -static_cast<int32_t>(operand_stack_slot_bytes);
+            emit_stack_offset_address(sequence_reg0, first_source_offset);
+            emit_mov_sp_to_reg(sequence_reg1);
+            emit_slot_loop(param_count, true, source_step, static_cast<int32_t>(local_slot_bytes));
          }
 
          return args_bytes + operand_bytes;
@@ -1228,6 +1375,35 @@ namespace sysio { namespace vm {
 
       /// Loads a native_value argument from the incoming argument array.
       void load_arg(uint32_t arg_idx, uint32_t dst) { emit_ldr_x_unsigned(dst, args_reg, arg_idx * local_slot_bytes); }
+
+      /// Zeroes the frame slots of the declared locals, which follow the parameter slots.
+      void emit_zero_locals() {
+         const uint32_t local_count = _local_slot_count - _param_count;
+         if (local_count <= max_unrolled_slot_count) {
+            for (uint32_t i = _param_count; i < _local_slot_count; ++i) { store_local(i, zero_reg); }
+            return;
+         }
+         // Slot i sits at frame_reg - (i + 1) * local_slot_bytes, so the run walks down from the first local.
+         emit_local_address(_param_count);
+         emit_mov_x_reg(sequence_reg1, scratch2);
+         emit_slot_loop(local_count, false, 0, -static_cast<int32_t>(local_slot_bytes));
+      }
+
+      /// Copies the incoming argument array into the parameter slots of the frame.
+      void emit_copy_args_to_locals() {
+         if (_param_count <= max_unrolled_slot_count) {
+            for (uint32_t i = 0; i < _param_count; ++i) {
+               load_arg(i, scratch0);
+               store_local(i, scratch0);
+            }
+            return;
+         }
+         emit_mov_x_reg(sequence_reg0, args_reg);
+         emit_local_address(0);
+         emit_mov_x_reg(sequence_reg1, scratch2);
+         emit_slot_loop(_param_count, true, static_cast<int32_t>(local_slot_bytes),
+                        -static_cast<int32_t>(local_slot_bytes));
+      }
 
       /// Loads a frame local slot into a register.
       void load_local(uint32_t local_idx, uint32_t dst) {
@@ -1343,6 +1519,10 @@ namespace sysio { namespace vm {
 
       /// Raises the WASM unreachable trap without unwinding through the generated frame.
       static void on_unreachable() { vm::throw_<wasm_interpreter_exception>("unreachable"); }
+
+      /// Raises the timeout once generated code has seen the run's timeout flag set, which is never cleared during the
+      /// run.
+      [[noreturn]] static void on_timeout() { vm::throw_<timeout_exception>("execution timed out"); }
 
       /// Raises the generated-call depth trap without returning through generated code.
       [[noreturn]] static void on_call_depth_exceeded() {
@@ -1772,6 +1952,17 @@ namespace sysio { namespace vm {
 
       /// Emits a sampled timeout poll before generated control flow can continue branching.
       void emit_timeout_check() { emit_call_helper(&check_timeout); }
+
+      /// Emits an unsampled timeout poll: reads the run's timeout flag through the context in x0, using `reg`, and
+      /// raises the timeout once it is set. Three instructions when it is clear.
+      void emit_context_timeout_check(uint32_t reg) {
+         constexpr uint32_t ldrb_w_unsigned_offset = 0x39400000u;
+         emit_ldr_x_unsigned(reg, return_reg, timeout_flag_offset());
+         emit_memory_op_zero_offset(ldrb_w_unsigned_offset, reg, reg);
+         const branch_t not_timed_out = emit_cbz_placeholder(reg);
+         emit_call_helper(&on_timeout);
+         fix_branch(not_timed_out, _code);
+      }
 
       /// Emits a placeholder unconditional B instruction.
       branch_t emit_b_placeholder() {

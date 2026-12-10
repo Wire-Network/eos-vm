@@ -12,7 +12,12 @@
 #include <sysio/vm/utils.hpp>
 #include <sysio/vm/wasm_stack.hpp>
 
+#if SYS_VM_HAS_AARCH64_JIT_BACKEND
+#   include <sysio/vm/aarch64.hpp>
+#endif
+
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -291,6 +296,10 @@ namespace sysio { namespace vm {
       static constexpr std::size_t remaining_call_depth_offset() {
          return offsetof(jit_execution_context, _remaining_call_depth);
       }
+#if SYS_VM_HAS_AARCH64_JIT_BACKEND
+      /// Returns the byte offset of the timeout flag pointer the AArch64 JIT polls.
+      static constexpr std::size_t timeout_flag_offset() { return offsetof(jit_execution_context, _timeout_flag); }
+#endif
 #if defined(__clang__)
 #   pragma clang diagnostic pop
 #elif defined(__GNUC__)
@@ -342,13 +351,22 @@ namespace sysio { namespace vm {
          auto saved_host                 = _host;
          auto saved_os_size              = get_operand_stack().size();
          auto saved_remaining_call_depth = _remaining_call_depth;
+#if SYS_VM_HAS_AARCH64_JIT_BACKEND
+         const std::atomic<bool>* const saved_timeout_flag = _timeout_flag;
+#endif
          auto g                          = scope_guard([&]() {
             _host                 = saved_host;
             _remaining_call_depth = saved_remaining_call_depth;
+#if SYS_VM_HAS_AARCH64_JIT_BACKEND
+            _timeout_flag = saved_timeout_flag;
+#endif
             get_operand_stack().eat(saved_os_size);
          });
 
          _host = host;
+#if SYS_VM_HAS_AARCH64_JIT_BACKEND
+         _timeout_flag = active_timed_run_has_timed_out ? active_timed_run_has_timed_out : &never_timed_out;
+#endif
 
          const auto& ft = _mod->jit_mod->get_function_type(func_index);
          this->type_check_args(ft, std::forward<Args>(args)...); // args not modified by type_check_args
@@ -366,14 +384,7 @@ namespace sysio { namespace vm {
                std::reverse(args_raw + 0, args_raw + sizeof...(Args));
                result = call_host_function(args_raw, func_index);
             } else {
-               std::size_t maximum_stack_usage =
-                     (_mod->maximum_stack + 2 /*frame ptr + return ptr*/) * (_remaining_call_depth + 1) +
-                     sizeof...(Args) + 4 /* scratch space */;
-               if constexpr (sys_vm_has_aarch64_jit_backend) {
-                  // AArch64 JIT stores each VM stack value in a 16-byte slot to preserve ABI stack alignment.
-                  maximum_stack_usage *= 2;
-               }
-               stack_allocator alt_stack(maximum_stack_usage * sizeof(native_value));
+               stack_allocator alt_stack(native_stack_bytes(sizeof...(Args)));
                using jit_fn_type =
                      std::conditional_t<sys_vm_has_aarch64_jit_backend, native_value (*)(void*, void*, native_value*),
                                         native_value (*)(void*, void*)>;
@@ -502,6 +513,20 @@ namespace sysio { namespace vm {
       inline void set_global_f64(uint32_t index, uint64_t value) { _globals[index].value.f64 = value; }
 
     protected:
+      /// Native stack, in bytes, for generated code entered with `arg_count` arguments and running to the call-depth
+      /// limit.
+      std::size_t native_stack_bytes(std::size_t arg_count) const {
+         const std::size_t call_levels = std::size_t{ _remaining_call_depth } + 1;
+#if SYS_VM_HAS_AARCH64_JIT_BACKEND
+         (void)arg_count; // The entry arguments stay on the caller's stack.
+         return aarch64_native_stack_bytes(_mod->maximum_stack, _mod->maximum_param_count, call_levels);
+#else
+         return ((_mod->maximum_stack + 2 /*frame ptr + return ptr*/) * call_levels + arg_count +
+                 4 /* scratch space */) *
+                sizeof(native_value);
+#endif
+      }
+
       template <typename T>
       native_value transform_arg(T&& value) {
          // make sure that the garbage bits are always zero.
@@ -600,10 +625,19 @@ namespace sysio { namespace vm {
          std::memcpy(&result, &arg0, sizeof(result));
          return result;
       }
+
+      /// Timeout flag of a run outside any timed_run; never set.
+      static inline const std::atomic<bool> never_timed_out{ false };
+      static_assert(sizeof(std::atomic<bool>) == 1 && std::atomic<bool>::is_always_lock_free,
+                    "AArch64 JIT reads the timeout flag as one byte");
 #endif
 
       host_type* _host                 = nullptr;
       uint32_t   _remaining_call_depth = 0;
+#if SYS_VM_HAS_AARCH64_JIT_BACKEND
+      /// Timeout flag of the timed_run executing this context's generated code, or `never_timed_out`.
+      const std::atomic<bool>* _timeout_flag = &never_timed_out;
+#endif
    };
 
    template <typename Host>

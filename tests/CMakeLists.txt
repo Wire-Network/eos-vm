@@ -183,6 +183,8 @@ add_executable(unit_tests main.cpp
    aarch64_jit_tests.cpp
    host_call_timeout_tests.cpp
    backend_tests.cpp
+   unreachable_call_tests.cpp
+   native_frame_tests.cpp
    vector_tests.cpp)
 setup_vm_target(unit_tests)
 target_link_libraries(unit_tests sys-vm Catch2::Catch2)
@@ -215,5 +217,8 @@ target_compile_definitions(fortified_exit_tests PUBLIC -DCATCH_CONFIG_NO_POSIX_S
 target_compile_options(fortified_exit_tests PRIVATE -O2 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2)
 
 # UNIT_TESTS: Discover
-catch_discover_tests(unit_tests)
+# Timing tests check their limit only after the work returns; the CTest timeout stops one whose work regresses.
+set(UNIT_TESTS_TIMING_TIMEOUT_SECONDS 60)
+catch_discover_tests(unit_tests TEST_SPEC "~[timing]")
+catch_discover_tests(unit_tests TEST_SPEC "[timing]" PROPERTIES TIMEOUT ${UNIT_TESTS_TIMING_TIMEOUT_SECONDS})
 catch_discover_tests(fortified_exit_tests)
