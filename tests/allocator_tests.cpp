@@ -279,6 +279,10 @@ TEST_CASE("stack_allocator throws when the stack size overflows", "[stack_alloca
    CHECK_THROWS_AS(stack_allocator(std::numeric_limits<std::size_t>::max()), wasm_bad_alloc);
    CHECK_THROWS_AS(stack_allocator(std::numeric_limits<std::size_t>::max() - stack_allocator::host_stack_size),
                    wasm_bad_alloc);
+   // Fits with the host stack, overflows only with the guard.
+   CHECK_THROWS_AS(stack_allocator(std::numeric_limits<std::size_t>::max() - stack_allocator::host_stack_size -
+                                   detail::stack_guard_size / 2),
+                   wasm_bad_alloc);
 }
 
 TEST_CASE("stack_allocator maps only stacks larger than the host stack size", "[stack_allocator]") {

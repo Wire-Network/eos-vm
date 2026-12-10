@@ -1,12 +1,20 @@
 #include <sysio/vm/backend.hpp>
 
+#include "wasm_module_builder.hpp"
 #include <catch2/catch.hpp>
 
 #include <pthread.h>
+#include <signal.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <functional>
+#include <string_view>
 #include <type_traits>
 
 #if SYS_VM_HAS_JIT_BACKEND
@@ -175,6 +183,171 @@ TEST_CASE("Early exits from the alternate stack reach a caller whose stack lies 
    CHECK(trap == call_exit::trap);
    CHECK(fault == call_exit::memory_fault);
    CHECK(reenter == call_exit::trap);
+}
+
+namespace {
+
+/// How a call that may exhaust its stack ended.
+enum class overflow_exit { returned, stack_overflow, other_trap, unexpected };
+
+template <typename F>
+overflow_exit overflow_exit_of(F&& f) {
+   try {
+      f();
+   } catch (const wasm_interpreter_exception& e) {
+      return std::string_view(e.detail()) == stack_overflow_message ? overflow_exit::stack_overflow
+                                                                     : overflow_exit::other_trap;
+   } catch (...) { return overflow_exit::unexpected; }
+   return overflow_exit::returned;
+}
+
+/// Stack each frame of the recursions below takes, at least.
+constexpr std::size_t recursion_frame_size = 4096;
+/// Never set; keeps the recursion below from being proven infinite.
+volatile bool stop_consuming = false;
+volatile std::uint64_t consumed_depth = 0;
+
+/// Recurses until the stack it runs on is exhausted.
+[[gnu::noinline]] std::uint64_t consume_stack(std::uint64_t depth) {
+   volatile char frame[recursion_frame_size];
+   frame[0] = static_cast<char>(depth);
+   if (stop_consuming)
+      return depth;
+   return consume_stack(depth + 1) + frame[0];
+}
+
+/// Recurses until less than `margin` bytes of the mapped stack are left above its guard, then runs `f`.
+[[gnu::noinline]] void descend_to_guard(std::ptrdiff_t margin, const std::function<void()>& f) {
+   volatile char frame[recursion_frame_size];
+   frame[0]                    = 0;
+   const char* const here      = static_cast<const char*>(__builtin_frame_address(0));
+   const char* const guard_end = reinterpret_cast<const char*>(stack_guard_range.data() + stack_guard_range.size());
+   if (here - guard_end > margin)
+      descend_to_guard(margin, f);
+   else
+      f();
+   frame[0] = 1;
+}
+
+/// Stack left above the guard when the nested module starts; less than its recursion needs.
+constexpr std::ptrdiff_t nested_start_margin = 256 * 1024;
+/// Recursion depth of the nested module: within the call depth limit, and deeper than nested_start_margin allows.
+constexpr std::uint32_t nested_depth = 100;
+/// i64 locals of each frame of the nested module.
+constexpr std::uint32_t nested_locals = 512;
+
+/// A module whose export "recurse"(n) calls itself n deep with `nested_locals` locals per frame. Its worst-case
+/// stack fits in the caller's stack, so it runs on whatever stack calls it.
+wasm_code make_nested_module() {
+   namespace wmb = wasm_module_builder;
+   using O       = opcodes;
+   wmb::module_spec mod;
+   mod.types = { { { types::i32 }, std::nullopt } };
+   mod.functions.push_back({ 0,
+                             { { nested_locals, types::i64 } },
+                             wmb::concat({ wmb::op_index(O::get_local, 0), { O::if_, types::pseudo },
+                                           wmb::op_index(O::get_local, 0), wmb::i32_const(1), { O::i32_sub },
+                                           wmb::op_index(O::call, 0), { O::end, O::end } }) });
+   mod.exports = { { "recurse", 0 } };
+   return wmb::build(mod);
+}
+
+} // namespace
+
+// Generated code that runs into the guard below the mapped stack ends the call with the stack overflow trap, again and
+// again, on the main thread and on a fresh thread, and the thread keeps no alternate signal stack after.
+TEST_CASE("Exhausting the mapped stack raises the stack overflow trap", "[alternate_stack_exit]") {
+   struct guard_host;
+   using rhf_t            = registered_host_functions<guard_host>;
+   using backend_t        = backend<rhf_t, jit>;
+   using nested_backend_t = backend<std::nullptr_t, jit>;
+   struct guard_host {
+      nested_backend_t* nested = nullptr;
+
+      void exhaust() { consumed_depth = consume_stack(0); }
+      void reenter() {
+         descend_to_guard(nested_start_margin, [this]() { nested->call("env", "recurse", nested_depth); });
+      }
+   };
+   rhf_t::add<&guard_host::exhaust>("env", "fail");
+   rhf_t::add<&guard_host::reenter>("env", "reenter");
+
+   wasm_allocator   wa;
+   wasm_allocator   nested_wa;
+   guard_host       host;
+   backend_t        bkend(alternate_stack_wasm, host, &wa);
+   wasm_code        nested_code = make_nested_module();
+   nested_backend_t nested(nested_code, &nested_wa);
+   host.nested = &nested;
+
+   struct outcome {
+      overflow_exit nested_alone       = overflow_exit::unexpected;
+      overflow_exit code_overflow      = overflow_exit::unexpected;
+      overflow_exit code_overflow_next = overflow_exit::unexpected;
+      overflow_exit trap               = overflow_exit::unexpected;
+      overflow_exit code_overflow_last = overflow_exit::unexpected;
+      bool          signal_stack_off   = false;
+   };
+   auto run_all = [&](outcome& out) {
+      out.nested_alone       = overflow_exit_of([&] { nested.call("env", "recurse", nested_depth); });
+      out.code_overflow      = overflow_exit_of([&] { bkend.call(host, "env", "reenter"); });
+      out.code_overflow_next = overflow_exit_of([&] { bkend.call(host, "env", "reenter"); });
+      out.trap               = overflow_exit_of([&] { bkend.call(host, "env", "trap"); });
+      out.code_overflow_last = overflow_exit_of([&] { bkend.call(host, "env", "reenter"); });
+      stack_t current;
+      out.signal_stack_off = sigaltstack(nullptr, &current) == 0 && (current.ss_flags & SS_DISABLE) != 0;
+   };
+   auto check = [](const outcome& out) {
+      CHECK(out.nested_alone == overflow_exit::returned);
+      CHECK(out.code_overflow == overflow_exit::stack_overflow);
+      CHECK(out.code_overflow_next == overflow_exit::stack_overflow);
+      CHECK(out.trap == overflow_exit::other_trap);
+      CHECK(out.code_overflow_last == overflow_exit::stack_overflow);
+      CHECK(out.signal_stack_off);
+   };
+
+   outcome main_thread;
+   run_all(main_thread);
+   check(main_thread);
+
+   low_stack_thread thread;
+   outcome          fresh_thread;
+   thread.run([&] { run_all(fresh_thread); });
+   check(fresh_thread);
+}
+
+// A host function that exhausts the mapped stack is not unwound: its fault goes to the previous disposition, which
+// here ends the process, so the call runs in a child process.
+TEST_CASE("A host function that exhausts the mapped stack is not unwound", "[alternate_stack_exit]") {
+   struct exhaust_host;
+   using rhf_t     = registered_host_functions<exhaust_host>;
+   using backend_t = backend<rhf_t, jit>;
+   struct exhaust_host {
+      void exhaust() { consumed_depth = consume_stack(0); }
+      void reenter() {}
+   };
+   rhf_t::add<&exhaust_host::exhaust>("env", "fail");
+   rhf_t::add<&exhaust_host::reenter>("env", "reenter");
+
+   wasm_allocator wa;
+   exhaust_host   host;
+   backend_t      bkend(alternate_stack_wasm, host, &wa);
+
+   const pid_t child = fork();
+   REQUIRE(child >= 0);
+   if (child == 0) {
+      // The expected fault writes no core file.
+      const rlimit no_core = { 0, 0 };
+      setrlimit(RLIMIT_CORE, &no_core);
+      try {
+         bkend.call(host, "env", "host_throw");
+      } catch (...) {}
+      _exit(EXIT_SUCCESS);
+   }
+   int status = 0;
+   REQUIRE(waitpid(child, &status, 0) == child);
+   REQUIRE(WIFSIGNALED(status));
+   CHECK((WTERMSIG(status) == SIGSEGV || WTERMSIG(status) == SIGBUS));
 }
 
 #endif

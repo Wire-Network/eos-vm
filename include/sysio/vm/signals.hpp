@@ -22,6 +22,19 @@
 #endif
 #include <ucontext.h>
 
+/// When set, a VM signal handler running on the alternate signal stack leaves through sigreturn into
+/// signal_landing instead of jumping out directly. Darwin clears its per-thread on-alternate-stack flag only in
+/// sigreturn, or in a jump to a mask-saving sigsetjmp, which this library avoids because its mask restore is
+/// process-wide; a direct jump would leave the flag set. Defaults on for Apple; tests set it on Linux x86_64 too.
+/// It changes inline function bodies, so it must have the same value throughout a program.
+#ifndef SYS_VM_SIGNAL_RETURN_LANDING
+#   if defined(__APPLE__)
+#      define SYS_VM_SIGNAL_RETURN_LANDING 1
+#   else
+#      define SYS_VM_SIGNAL_RETURN_LANDING 0
+#   endif
+#endif
+
 namespace sysio { namespace vm {
 
    // Fixes a duplicate symbol build issue when building with `-fvisibility=hidden`
@@ -47,6 +60,11 @@ namespace sysio { namespace vm {
 
    // Fixes a duplicate symbol build issue when building with `-fvisibility=hidden`
    __attribute__((visibility("default"))) inline thread_local std::exception_ptr saved_exception{ nullptr };
+
+   /// Value the signal handler's jump carries for a fault in stack_guard_range.
+   inline constexpr int stack_overflow_jump = -2;
+   /// Message of the trap raised when generated code exhausts its stack.
+   inline constexpr const char* stack_overflow_message = "stack overflow";
 
    template <int Sig>
    inline struct sigaction prev_signal_handler;
@@ -170,17 +188,83 @@ namespace sysio { namespace vm {
       }
    }
 
+#if SYS_VM_SIGNAL_RETURN_LANDING
+   /// Jump that signal_landing makes, recorded by the handler that returns into it.
+   __attribute__((visibility("default"))) inline thread_local sigjmp_buf* landing_dest = nullptr;
+   __attribute__((visibility("default"))) inline thread_local int         landing_value = 0;
+
+   /// Where a handler that ran on the alternate signal stack resumes its thread: the jump to the VM signal frame.
+   [[noreturn]] inline void signal_landing() { siglongjmp(*landing_dest, landing_value); }
+
+   /// Points the interrupted context at signal_landing, to run on `sp` with every signal blocked; the VM signal frame
+   /// restores the mask after the jump.
+   inline void redirect_to_landing(void* uap, std::uintptr_t sp) {
+      auto* const context = static_cast<ucontext_t*>(uap);
+      sigfillset(&context->uc_sigmask);
+#   if defined(__APPLE__)
+      // Darwin's sigreturn sets the on-alternate-stack flag from uc_onstack, which a nested delivery leaves set; the
+      // landing runs off the alternate stack.
+      context->uc_onstack = 0;
+#   endif
+#   if defined(__APPLE__) && defined(__aarch64__)
+      __darwin_arm_thread_state64_set_pc_fptr(context->uc_mcontext->__ss, &signal_landing);
+      __darwin_arm_thread_state64_set_sp(context->uc_mcontext->__ss, reinterpret_cast<void*>(sp));
+#   elif defined(__x86_64__)
+      // x86_64 enters a function with the stack 8 bytes below 16-byte alignment, as a call leaves it.
+      constexpr std::uintptr_t return_address_bytes = 8;
+#      if defined(__APPLE__)
+      context->uc_mcontext->__ss.__rip = reinterpret_cast<std::uintptr_t>(&signal_landing);
+      context->uc_mcontext->__ss.__rsp = sp - return_address_bytes;
+#      elif defined(__linux__)
+      context->uc_mcontext.gregs[REG_RIP] = reinterpret_cast<greg_t>(&signal_landing);
+      context->uc_mcontext.gregs[REG_RSP] = static_cast<greg_t>(sp - return_address_bytes);
+#      else
+#         error "SYS_VM_SIGNAL_RETURN_LANDING is not supported on this platform"
+#      endif
+#   else
+#      error "SYS_VM_SIGNAL_RETURN_LANDING is not supported on this platform"
+#   endif
+   }
+#endif
+
+   /// Ends the handling of a signal with a jump to `dest` carrying `value`. With SYS_VM_SIGNAL_RETURN_LANDING, a
+   /// handler on the alternate signal stack records the jump and returns into signal_landing, which makes it.
+   /// @return true: the handler returns.
+   inline bool jump_out_of_signal_handler(sigjmp_buf* dest, int value, [[maybe_unused]] void* uap) {
+#if SYS_VM_SIGNAL_RETURN_LANDING
+      stack_t current;
+      if (uap && sigaltstack(nullptr, &current) == 0 && (current.ss_flags & SS_ONSTACK) != 0) {
+         landing_dest  = dest;
+         landing_value = value;
+         // The landing runs below this frame: the handler's frames are dead once it returns.
+         constexpr std::uintptr_t stack_alignment = 16;
+         const std::uintptr_t     frame = reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0));
+         redirect_to_landing(uap, frame & ~(stack_alignment - 1));
+         return true;
+      }
+#endif
+      siglongjmp(*dest, value);
+   }
+
    /// Returns true when an active VM signal frame handled the signal or false when it must be chained.
    inline bool handle_active_vm_signal(int sig, siginfo_t* info, void* uap, sigjmp_buf* dest) {
       const void* addr = info->si_addr;
+      const void* const interrupted_pc = signal_instruction_pointer(uap);
 
       // neither range set means legacy catch-all behavior; useful for some of the old tests
       if (code_memory_range.empty() && memory_range.empty())
-         siglongjmp(*dest, sig);
+         return jump_out_of_signal_handler(dest, sig, uap);
 
       // a failure in the memory range is always jumped out of
       if (addr >= memory_range.data() && addr < memory_range.data() + memory_range.size())
-         siglongjmp(*dest, sig);
+         return jump_out_of_signal_handler(dest, sig, uap);
+
+      // Generated code that faults in the guard below the mapped stack has overflowed it. Host code there is not
+      // unwound: its frames may hold locks and destructors, so the fault is chained below.
+      if (fault_is_synchronous(sig, info, uap) && addr >= stack_guard_range.data() &&
+          addr < stack_guard_range.data() + stack_guard_range.size() && interrupted_pc &&
+          pc_in_code_memory_range(interrupted_pc))
+         return jump_out_of_signal_handler(dest, stack_overflow_jump, uap);
 
       // A synchronous fault whose address or interrupted PC lies in this thread's code arena is ours
       // whatever the process-wide timed-out flag says: the x86_64 timeout revokes the shared module's
@@ -190,10 +274,9 @@ namespace sysio { namespace vm {
       // both are equal), so a code-generation fault inside the arena now unwinds instead of aborting.
       // A signal sent with kill() or pthread_kill() is not a fault at that PC and keeps the handling
       // below, where a directed timeout signal is still honoured through the flag.
-      const void* const interrupted_pc = signal_instruction_pointer(uap);
       if (fault_is_synchronous(sig, info, uap) &&
           (pc_in_code_memory_range(addr) || (interrupted_pc && pc_in_code_memory_range(interrupted_pc))))
-         siglongjmp(*dest, sig);
+         return jump_out_of_signal_handler(dest, sig, uap);
 
       const bool execution_timed_out = execution_has_timed_out();
       // SEGV/BUS/ILL can come from a revoked code page or from the directed AArch64 interruption signal.
@@ -204,7 +287,7 @@ namespace sysio { namespace vm {
          return false;
       }
       if (execution_timed_out && active_timed_run_has_timed_out && !code_memory_range.empty() &&
-          !pc_in_code_memory_range(signal_instruction_pointer(uap))) {
+          !pc_in_code_memory_range(interrupted_pc)) {
          // A directed AArch64 timeout signal can arrive while generated code is executing a host function.
          // Jumping across that host/libc frame is undefined and corrupts process state.  The safe behavior is to
          // consume this signal and let host code return to a cooperative check or a later VM interrupt point; making
@@ -212,8 +295,7 @@ namespace sysio { namespace vm {
          return true;
       }
       // otherwise, jump out
-      siglongjmp(*dest, sig);
-      return true;
+      return jump_out_of_signal_handler(dest, sig, uap);
    }
 
    inline void signal_handler(int sig, siginfo_t* info, void* uap) {
@@ -282,7 +364,9 @@ namespace sysio { namespace vm {
       sa.sa_sigaction = &signal_handler;
       sigemptyset(&sa.sa_mask);
       sigaddset(&sa.sa_mask, SIGPROF);
-      sa.sa_flags = SA_NODEFER | SA_SIGINFO;
+      // SA_ONSTACK: on the thread's alternate signal stack, which stack_allocator::run provides, the handler still
+      // runs once the mapped stack is exhausted.
+      sa.sa_flags = SA_NODEFER | SA_SIGINFO | SA_ONSTACK;
       install_signal_handler_once<SIGSEGV>(sa);
 #ifndef __linux__
       install_signal_handler_once<SIGBUS>(sa);
@@ -308,6 +392,8 @@ namespace sysio { namespace vm {
    /// during the lifetime of these objects or the behavior is undefined.
    ///
    /// signals handled: SIGSEGV, SIGBUS (except on Linux), SIGFPE, and SIGILL on AArch64
+   ///
+   /// A fault in stack_guard_range raises wasm_interpreter_exception instead of calling e.
    ///
    // Make this noinline to prevent possible corruption of the caller's local variables.
    // It's unlikely, but I'm not sure that it can definitely be ruled out if both
@@ -372,6 +458,8 @@ namespace sysio { namespace vm {
             std::exception_ptr exception = std::move(saved_exception);
             saved_exception              = nullptr;
             std::rethrow_exception(exception);
+         } else if (sig == stack_overflow_jump) {
+            throw wasm_interpreter_exception{ stack_overflow_message };
          } else {
             e(sig);
          }

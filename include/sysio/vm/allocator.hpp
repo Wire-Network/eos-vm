@@ -5,19 +5,23 @@
 #include <sysio/vm/exceptions.hpp>
 #include <sysio/vm/span.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <exception>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <set>
+#include <span>
 #include <utility>
 #include <vector>
 
+#include <signal.h>
 #include <sys/mman.h>
 #if defined(__APPLE__) && defined(__aarch64__)
 #   include <pthread.h>
@@ -121,38 +125,141 @@ namespace sysio { namespace vm {
       size_t                     index = 0;
    };
 
-   // Conditionally allocates a new stack leaving enough room
-   // for host function and signal handler execution.  If
-   // the required stack size is small enough to fit in the
-   // regular program stack, does nothing and returns nullptr.
+   /// Inaccessible guard region below the mapped stack the generated code is running on, on this thread; empty when
+   /// it runs on the caller's stack. A fault in it is a stack overflow.
+   __attribute__((visibility("default"))) inline thread_local std::span<std::byte> stack_guard_range;
+
+   namespace detail {
+      /// Bytes of inaccessible guard below a mapped stack, so an overflow faults instead of reaching other memory.
+      /// Matches the Linux kernel's default stack guard gap, and is a multiple of every supported page size.
+      inline constexpr std::size_t stack_guard_size = std::size_t{ 1024 } * 1024;
+      /// Smallest alternate signal stack this library maps for a thread.
+      inline constexpr std::size_t min_signal_stack_size = std::size_t{ 64 } * 1024;
+
+      /// Alternate signal stack of the calling thread, mapped on first use above a guard and unmapped when the thread
+      /// exits. The VM signal handler runs on it, so it can still run once a mapped stack is exhausted.
+      class thread_signal_stack {
+       public:
+         thread_signal_stack() = default;
+         thread_signal_stack(const thread_signal_stack&)            = delete;
+         thread_signal_stack& operator=(const thread_signal_stack&) = delete;
+         /// Unmaps the stack, unless the kernel may still deliver signals onto it: then it reports that and leaves it
+         /// mapped.
+         ~thread_signal_stack() {
+            if (_mapping == nullptr)
+               return;
+            stack_t current;
+            bool    registered = true;
+            if (::sigaltstack(nullptr, &current) == 0) {
+               registered = (current.ss_flags & SS_DISABLE) == 0 && current.ss_sp == stack_bottom();
+               stack_t disabled{};
+               disabled.ss_flags = SS_DISABLE;
+               if (registered && ::sigaltstack(&disabled, nullptr) == 0)
+                  registered = false;
+            }
+            if (registered) {
+               std::fputs("sys-vm: the alternate signal stack is still registered at thread exit; it stays mapped\n",
+                          stderr);
+               return;
+            }
+            ::munmap(_mapping, _mapping_size);
+         }
+
+         /// Registers this stack as the calling thread's alternate signal stack unless the thread already has one.
+         /// @return true when it was registered; the caller then calls release().
+         bool acquire() {
+            stack_t current;
+            SYS_VM_ASSERT(::sigaltstack(nullptr, &current) == 0, wasm_bad_alloc, "failed to query the signal stack");
+            if ((current.ss_flags & SS_DISABLE) == 0)
+               return false;
+            if (_mapping == nullptr)
+               map();
+            stack_t stack{};
+            stack.ss_sp   = stack_bottom();
+            stack.ss_size = _mapping_size - stack_guard_size;
+            SYS_VM_ASSERT(::sigaltstack(&stack, nullptr) == 0, wasm_bad_alloc, "failed to register the signal stack");
+            return true;
+         }
+
+         /// Unregisters the stack registered by acquire().
+         /// @return false when the kernel refuses; the stack then stays registered and mapped.
+         [[nodiscard]] bool release() {
+            stack_t disabled{};
+            disabled.ss_flags = SS_DISABLE;
+            return ::sigaltstack(&disabled, nullptr) == 0;
+         }
+
+       private:
+         void map() {
+            const std::size_t pagesize   = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
+            const std::size_t stack_size = std::max(static_cast<std::size_t>(SIGSTKSZ), min_signal_stack_size);
+            const std::size_t size       = ((stack_size + pagesize - 1) & ~(pagesize - 1)) + stack_guard_size;
+            void*             mapping    = ::mmap(nullptr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            SYS_VM_ASSERT(mapping != MAP_FAILED, wasm_bad_alloc, "failed to map the signal stack");
+            if (::mprotect(static_cast<char*>(mapping) + stack_guard_size, size - stack_guard_size,
+                           PROT_READ | PROT_WRITE) != 0) {
+               ::munmap(mapping, size);
+               throw wasm_bad_alloc{ "failed to map the signal stack" };
+            }
+            _mapping      = mapping;
+            _mapping_size = size;
+         }
+
+         void* stack_bottom() const { return static_cast<char*>(_mapping) + stack_guard_size; }
+
+         void*       _mapping      = nullptr;
+         std::size_t _mapping_size = 0;
+      };
+
+      /// The calling thread's alternate signal stack.
+      __attribute__((visibility("default"))) inline thread_local thread_signal_stack signal_stack;
+   } // namespace detail
+
+   /// Conditionally maps a new stack, above an inaccessible guard, with room below the generated code's frames for host
+   /// functions. When the required size fits in the caller's stack, maps nothing and top() returns nullptr.
    class stack_allocator {
     public:
       /// Stack kept for host functions below the generated code's frames; also the largest size run on the caller's
       /// stack.
       static constexpr std::size_t host_stack_size = std::size_t{ 4 } * 1024 * 1024;
 
-      /// Maps a stack of `min_size` bytes, rounded up to whole pages, plus host_stack_size when `min_size` exceeds
-      /// host_stack_size.
+      /// Maps a stack of `min_size` bytes, rounded up to whole pages, plus host_stack_size, above a guard of
+      /// detail::stack_guard_size bytes, when `min_size` exceeds host_stack_size.
       /// @throws wasm_bad_alloc when that size overflows or the stack cannot be mapped.
       explicit stack_allocator(std::size_t min_size) {
          if (min_size > host_stack_size) {
-            const std::size_t pagesize = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
-            std::size_t       rounded  = 0;
+            const std::size_t pagesize     = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
+            std::size_t       rounded      = 0;
+            std::size_t       size         = 0;
+            std::size_t       mapping_size = 0;
             SYS_VM_ASSERT(!__builtin_add_overflow(min_size, pagesize - 1, &rounded) &&
-                                !__builtin_add_overflow(rounded & ~(pagesize - 1), host_stack_size, &_size),
+                                !__builtin_add_overflow(rounded & ~(pagesize - 1), host_stack_size, &size) &&
+                                !__builtin_add_overflow(size, detail::stack_guard_size, &mapping_size),
                           wasm_bad_alloc, "native stack size overflows");
             int flags = MAP_PRIVATE | MAP_ANONYMOUS;
 #ifdef MAP_STACK
             flags |= MAP_STACK;
 #endif
-            void* mapping = ::mmap(nullptr, _size, PROT_READ | PROT_WRITE, flags, -1, 0);
+#ifdef MAP_NORESERVE
+            // The stack is sized for the deepest call chain the depth limit allows; only what a run touches is used.
+            flags |= MAP_NORESERVE;
+#endif
+            void* mapping = ::mmap(nullptr, mapping_size, PROT_NONE, flags, -1, 0);
             SYS_VM_ASSERT(mapping != MAP_FAILED, wasm_bad_alloc, "failed to map the native stack");
-            _ptr = mapping;
+            void* stack = static_cast<char*>(mapping) + detail::stack_guard_size;
+            if (::mprotect(stack, size, PROT_READ | PROT_WRITE) != 0) {
+               ::munmap(mapping, mapping_size);
+               throw wasm_bad_alloc{ "failed to map the native stack" };
+            }
+            _ptr  = stack;
+            _size = size;
          }
       }
+      stack_allocator(const stack_allocator&)            = delete;
+      stack_allocator& operator=(const stack_allocator&) = delete;
       ~stack_allocator() {
          if (_ptr) {
-            ::munmap(_ptr, _size);
+            ::munmap(static_cast<char*>(_ptr) - detail::stack_guard_size, detail::stack_guard_size + _size);
          }
       }
       void* top() const {
@@ -167,10 +274,15 @@ namespace sysio { namespace vm {
       ///
       /// An exception `f` throws is rethrown on the caller's stack. A `siglongjmp` out of `f` must target a
       /// `sigsetjmp` called inside `f`: glibc's fortified longjmp aborts on a jump down to another stack.
+      /// While `f` runs on the mapped stack, stack_guard_range names its guard and the thread has an alternate signal
+      /// stack.
       template <typename F>
       void run(F&& f) {
 #if SYS_VM_TARGET_X86_64 || SYS_VM_HAS_AARCH64_JIT_BACKEND
          if (_ptr) {
+            const bool                 registered_signal_stack = detail::signal_stack.acquire();
+            const std::span<std::byte> previous_guard_range    = stack_guard_range;
+            stack_guard_range = { static_cast<std::byte*>(_ptr) - detail::stack_guard_size, detail::stack_guard_size };
             // The switch carries no unwind information, so nothing may propagate through it.
             std::exception_ptr error;
             auto               guarded = [&]() noexcept {
@@ -181,9 +293,13 @@ namespace sysio { namespace vm {
             call_on_stack(
                   static_cast<char*>(top()) - saved_sp_slot_size,
                   [](void* data) { (*static_cast<decltype(guarded)*>(data))(); }, &guarded);
+            stack_guard_range = previous_guard_range;
+            const bool released = !registered_signal_stack || detail::signal_stack.release();
+            // The run's own outcome comes first; a refused release is reported only when the run succeeded.
             if (error) {
                std::rethrow_exception(std::move(error));
             }
+            SYS_VM_ASSERT(released, wasm_bad_alloc, "failed to unregister the signal stack");
             return;
          }
 #endif
@@ -239,7 +355,9 @@ namespace sysio { namespace vm {
       }
 #endif
 
+      /// Lowest usable address of the mapped stack, just above its guard; nullptr when nothing was mapped.
       void*       _ptr  = nullptr;
+      /// Usable bytes above `_ptr`.
       std::size_t _size = 0;
    };
 

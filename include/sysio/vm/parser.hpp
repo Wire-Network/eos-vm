@@ -89,8 +89,6 @@ namespace sysio { namespace vm {
       void on_local(const Options&, std::uint8_t, const std::uint32_t) {}
       void push_stack(const Options& /*options*/, std::uint8_t /*type*/) {}
       void pop_stack(std::uint8_t /*type*/) {}
-      void push_unreachable() {}
-      void pop_unreachable() {}
       static constexpr bool is_defined = false;
    };
    template<typename Options>
@@ -124,26 +122,24 @@ namespace sysio { namespace vm {
    template<typename Options>
    constexpr auto get_max_func_local_bytes_no_stack_c(long) -> bool { return false; }
 
+   /// Adds the operand stack to max_func_local_bytes. The caller reports the operands of reachable code only.
    template<typename Options, typename Enable = void>
    struct max_func_local_bytes_stack_checker : max_func_local_bytes_checker<Options> {
       explicit constexpr max_func_local_bytes_stack_checker(const max_func_local_bytes_checker<Options>& base) : max_func_local_bytes_checker<Options>(base) {}
+      /// Counts a reachable operand of `type` pushed onto the stack.
       void push_stack(const Options& options, std::uint8_t type) {
-         if(unreachable_depth == 0 && (detail::get_max_func_local_bytes_flags(options) & max_func_local_bytes_flags_t::stack) != (max_func_local_bytes_flags_t)0) {
+         if((detail::get_max_func_local_bytes_flags(options) & max_func_local_bytes_flags_t::stack) !=
+            (max_func_local_bytes_flags_t)0) {
             this->on_type(options, type);
          }
       }
+      /// Uncounts a reachable operand of `type` removed from the stack.
       void pop_stack(const Options& options, std::uint8_t type) {
-         if(unreachable_depth == 0 && (detail::get_max_func_local_bytes_flags(options) & max_func_local_bytes_flags_t::stack) != (max_func_local_bytes_flags_t)0) {
+         if((detail::get_max_func_local_bytes_flags(options) & max_func_local_bytes_flags_t::stack) !=
+            (max_func_local_bytes_flags_t)0) {
             this->_count -= get_size_for_type(type);
          }
       }
-      void push_unreachable() {
-         ++unreachable_depth;
-      }
-      void pop_unreachable() {
-         --unreachable_depth;
-      }
-      std::uint32_t unreachable_depth = 0;
    };
    template<typename Options>
    struct max_func_local_bytes_stack_checker<Options, std::enable_if_t<!max_func_local_bytes_checker<Options>::is_defined ||
@@ -151,8 +147,6 @@ namespace sysio { namespace vm {
       explicit constexpr max_func_local_bytes_stack_checker(const max_func_local_bytes_checker<Options>&) {}
       void push_stack(const Options& /*options*/, std::uint8_t /*type*/) {}
       void pop_stack(const Options& /*options*/, std::uint8_t /*type*/) {}
-      void push_unreachable() {}
-      void pop_unreachable() {}
    };
 
    MAX_ELEMENTS(max_local_sets, 0xFFFFFFFFu)
@@ -627,17 +621,25 @@ namespace sysio { namespace vm {
          static constexpr uint8_t unreachable_tag = 0x80;
          static constexpr uint8_t scope_tag = 0x81;
          uint32_t operand_depth = 0;
+         /// Largest operand depth reached by reachable code.
          uint32_t maximum_operand_depth = 0;
+         /// Number of unreachable_tag entries on `state`. Code is reachable when it is zero; any scope opened in
+         /// unreachable code is unreachable too.
+         uint32_t unreachable_scopes = 0;
          detail::max_func_local_bytes_stack_checker<Options> local_bytes_checker;
          const Options& options;
+         /// True when the code being validated can execute.
+         bool reachable() const { return unreachable_scopes == 0; }
          void push(uint8_t type) {
             assert(type != unreachable_tag && type != scope_tag);
             assert(type == types::i32 || type == types::i64 || type == types::f32 || type == types::f64 || type == any_type);
             SYS_VM_ASSERT(operand_depth < std::numeric_limits<uint32_t>::max(), wasm_parse_exception, "integer overflow in operand depth");
             ++operand_depth;
-            maximum_operand_depth = std::max(operand_depth, maximum_operand_depth);
             state.push_back(type);
-            local_bytes_checker.push_stack(options, type);
+            if (reachable()) {
+               maximum_operand_depth = std::max(operand_depth, maximum_operand_depth);
+               local_bytes_checker.push_stack(options, type);
+            }
          }
          void pop(uint8_t expected) {
             assert(expected != unreachable_tag && expected != scope_tag);
@@ -645,9 +647,7 @@ namespace sysio { namespace vm {
             SYS_VM_ASSERT(!state.empty(), wasm_parse_exception, "unexpected pop");
             if (state.back() != unreachable_tag) {
                SYS_VM_ASSERT(state.back() == expected || state.back() == any_type, wasm_parse_exception, "wrong type");
-               local_bytes_checker.pop_stack(options, expected);
-               --operand_depth;
-               state.pop_back();
+               remove_operand();
             }
          }
          uint8_t pop() {
@@ -656,9 +656,7 @@ namespace sysio { namespace vm {
                return any_type;
             else {
                uint8_t result = state.back();
-               --operand_depth;
-               local_bytes_checker.pop_stack(options, result);
-               state.pop_back();
+               remove_operand();
                return result;
             }
          }
@@ -675,13 +673,17 @@ namespace sysio { namespace vm {
             pop(expected);
             push(expected);
          }
+         /// Drops the operands of the current scope and makes the rest of it unreachable. Idempotent within a scope.
          void start_unreachable() {
             while(!state.empty() && state.back() != scope_tag) {
-               if (state.back() != unreachable_tag)
-                  --operand_depth;
-               state.pop_back();
+               if (state.back() == unreachable_tag) {
+                  --unreachable_scopes;
+                  state.pop_back();
+               } else {
+                  remove_operand();
+               }
             }
-            local_bytes_checker.push_unreachable();
+            ++unreachable_scopes;
             state.push_back(unreachable_tag);
          }
          void push_scope() {
@@ -691,7 +693,7 @@ namespace sysio { namespace vm {
             pop(expected_result);
             SYS_VM_ASSERT(!state.empty(), wasm_parse_exception, "unexpected end");
             if (state.back() == unreachable_tag) {
-               local_bytes_checker.pop_unreachable();
+               --unreachable_scopes;
                state.pop_back();
             }
             SYS_VM_ASSERT(state.back() == scope_tag, wasm_parse_exception, "unexpected end");
@@ -702,11 +704,21 @@ namespace sysio { namespace vm {
          }
          void finish() {
             if (!state.empty() && state.back() == unreachable_tag) {
+               --unreachable_scopes;
                state.pop_back();
             }
             SYS_VM_ASSERT(state.empty(), wasm_parse_exception, "stack not empty at scope end");
          }
          uint32_t depth() const { return operand_depth; }
+
+       private:
+         /// Removes the operand on top of the stack, uncounting it if it was pushed by reachable code.
+         void remove_operand() {
+            if (reachable())
+               local_bytes_checker.pop_stack(options, state.back());
+            --operand_depth;
+            state.pop_back();
+         }
       };
 
       struct local_types_t {
