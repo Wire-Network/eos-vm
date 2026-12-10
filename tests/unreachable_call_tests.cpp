@@ -309,7 +309,8 @@ std::vector<parity_case> parity_cases() {
 /// Parameter count and call count of the module that calls a wide function in unreachable code.
 constexpr uint32_t large_param_count = 1u << 18;
 constexpr uint32_t large_call_count  = 1u << 18;
-/// Upper bound on validating that module when each call costs constant time.
+/// Upper bound on validating that module when each call costs constant time. Tests tagged [timing] also run
+/// under a CTest timeout (tests/CMakeLists.txt), so a regression fails before the check below is reached.
 constexpr std::chrono::seconds large_module_time_limit{ 5 };
 
 /// Type indices of the large module.
@@ -678,12 +679,13 @@ VALIDATION_TEST_CASE("Calls in unreachable code are accepted or rejected as befo
    }
 }
 
-VALIDATION_TEST_CASE("Many calls with many parameters in unreachable code validate quickly", "[unreachable_call]") {
+VALIDATION_TEST_CASE("Many calls with many parameters in unreachable code validate quickly",
+                     "[unreachable_call][timing]") {
    check_validates_quickly<TestType>(make_large_module({ opcodes::call, large_wide_callee }));
 }
 
 VALIDATION_TEST_CASE("Many call_indirects with many parameters in unreachable code validate quickly",
-                     "[unreachable_call]") {
+                     "[unreachable_call][timing]") {
    check_validates_quickly<TestType>(
          make_large_module({ opcodes::call_indirect, large_wide_type, call_indirect_reserved }));
 }
@@ -717,7 +719,7 @@ BACKEND_TEST_CASE("Functions with many parameters and locals start their locals 
 }
 
 VALIDATION_TEST_CASE("Branches out of a deep operand stack in unreachable code validate quickly",
-                     "[unreachable_call]") {
+                     "[unreachable_call][timing]") {
    check_validates_quickly<TestType>(make_dead_deep_branch_module());
 }
 
