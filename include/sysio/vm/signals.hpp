@@ -7,7 +7,9 @@
 #include <sysio/vm/utils.hpp>
 
 #include <atomic>
+#include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <setjmp.h>
@@ -227,10 +229,62 @@ namespace sysio { namespace vm {
    }
 #endif
 
-   /// Ends the handling of a signal with a jump to `dest` carrying `value`. With SYS_VM_SIGNAL_RETURN_LANDING, a
-   /// handler on the alternate signal stack records the jump and returns into signal_landing, which makes it.
+#if defined(__linux__)
+   /// Linux's SS_AUTODISARM signal stack flag. glibc's <signal.h> lacks it, and <linux/signal.h> conflicts with it.
+#   if defined(SS_AUTODISARM)
+   inline constexpr int autodisarm_signal_stack_flag = SS_AUTODISARM;
+#   else
+   inline constexpr int autodisarm_signal_stack_flag = static_cast<int>(1u << 31);
+#   endif
+
+   /// An SS_AUTODISARM signal stack registration that the VM signal handler changed before jumping out.
+   struct disarmed_signal_stack_registration {
+      bool    pending      = false;
+      stack_t registration = {};
+   };
+   /// Registration for the VM signal frame to put back after the handler's jump.
+   __attribute__((visibility("default"))) inline thread_local disarmed_signal_stack_registration disarmed_signal_stack;
+
+   /// Linux unregisters an SS_AUTODISARM signal stack while a handler runs on it and registers it again in sigreturn,
+   /// which a jump out of the handler skips; glibc's fortified longjmp also refuses a jump down from a stack that is
+   /// not reported as the signal stack. When the interrupted thread's registration has the flag, registers the stack
+   /// again without it, in the kernel and in the context sigreturn restores; restore_disarmed_signal_stack() puts the
+   /// flag back after the jump.
+   inline void rearm_disarmed_signal_stack(void* uap) {
+      if (!uap)
+         return;
+      stack_t& interrupted = static_cast<ucontext_t*>(uap)->uc_stack;
+      if ((interrupted.ss_flags & autodisarm_signal_stack_flag) == 0 || (interrupted.ss_flags & SS_DISABLE) != 0)
+         return;
+      disarmed_signal_stack = { true, interrupted };
+      interrupted.ss_flags &= ~autodisarm_signal_stack_flag;
+      // The result is not checked: the kernel accepted this stack before, and Linux reports no thread on a disarmed
+      // stack. Were it refused, the jump would go as without this step and the original still comes back after it.
+      sigaltstack(&interrupted, nullptr);
+   }
+
+   /// Puts back the registration rearm_disarmed_signal_stack() changed; called by the VM signal frame after the jump.
+   inline void restore_disarmed_signal_stack() {
+      if (!disarmed_signal_stack.pending)
+         return;
+      disarmed_signal_stack.pending = false;
+      if (sigaltstack(&disarmed_signal_stack.registration, nullptr) != 0) {
+         const std::string message =
+               detail::errno_message("failed to restore an SS_AUTODISARM alternate signal stack", errno);
+         std::fprintf(stderr, "sys-vm: %s\n", message.c_str());
+      }
+   }
+#endif
+
+   /// Ends the handling of a signal with a jump to `dest` carrying `value`. On Linux, a handler on a stack that Linux
+   /// disarmed for it first registers that stack again (rearm_disarmed_signal_stack). With
+   /// SYS_VM_SIGNAL_RETURN_LANDING, a handler on the alternate signal stack records the jump and returns into
+   /// signal_landing, which makes it.
    /// @return true: the handler returns.
    inline bool jump_out_of_signal_handler(sigjmp_buf* dest, int value, [[maybe_unused]] void* uap) {
+#if defined(__linux__)
+      rearm_disarmed_signal_stack(uap);
+#endif
 #if SYS_VM_SIGNAL_RETURN_LANDING
       stack_t current;
       if (uap && sigaltstack(nullptr, &current) == 0 && (current.ss_flags & SS_ONSTACK) != 0) {
@@ -450,6 +504,9 @@ namespace sysio { namespace vm {
             throw;
          }
       } else {
+#if defined(__linux__)
+         restore_disarmed_signal_stack();
+#endif
          pthread_sigmask(SIG_SETMASK, &old_sigmask, nullptr);
          std::atomic_store(&signal_dest, old_signal_handler);
          code_memory_range = old_code_memory_range;

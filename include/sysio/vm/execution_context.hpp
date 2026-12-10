@@ -372,12 +372,14 @@ namespace sysio { namespace vm {
          auto saved_host                 = _host;
          auto saved_os_size              = get_operand_stack().size();
          auto saved_remaining_call_depth = _remaining_call_depth;
+         const bool saved_executing      = _executing;
 #if SYS_VM_HAS_AARCH64_JIT_BACKEND
          const std::atomic<bool>* const saved_timeout_flag = _timeout_flag;
 #endif
          auto g                          = scope_guard([&]() {
             _host                 = saved_host;
             _remaining_call_depth = saved_remaining_call_depth;
+            _executing            = saved_executing;
 #if SYS_VM_HAS_AARCH64_JIT_BACKEND
             _timeout_flag = saved_timeout_flag;
 #endif
@@ -391,10 +393,17 @@ namespace sysio { namespace vm {
 
          SYS_VM_ASSERT(func_index < _mod->jit_mod->get_imported_functions_size() + _mod->jit_mod->functions.size(),
                        wasm_interpreter_exception, "cannot execute function, function not found");
-         // The entry frame takes one level of the call depth, as in the interpreter.
-         SYS_VM_ASSERT(_remaining_call_depth != 0, wasm_interpreter_exception, stack_overflow_message);
+         // The arguments are checked before the call depth, as in the interpreter.
          const auto& ft = _mod->jit_mod->get_function_type(func_index);
          this->type_check_args(ft, std::forward<Args>(args)...); // args not modified by type_check_args
+         // The entry frame takes one level of the call depth, as in the interpreter. Called from a host function of an
+         // active run, the field holds the levels left to that host function's frame, its own included.
+         if (_executing) {
+            SYS_VM_ASSERT(_remaining_call_depth > 1, wasm_interpreter_exception, stack_overflow_message);
+            --_remaining_call_depth;
+         }
+         SYS_VM_ASSERT(_remaining_call_depth != 0, wasm_interpreter_exception, stack_overflow_message);
+         _executing = true;
          native_value result;
 
 #pragma GCC diagnostic push
@@ -415,6 +424,11 @@ namespace sysio { namespace vm {
                const uint64_t caller_fpcr = read_fpcr();
                write_fpcr(default_fpcr);
                auto restore_fpcr = scope_guard{ [caller_fpcr]() { write_fpcr(caller_fpcr); } };
+#elif SYS_VM_HAS_JIT_BACKEND && SYS_VM_TARGET_X86_64
+               // The entry trampoline loads the default MXCSR and restores the caller's when generated code returns; a
+               // trap leaves past that restore, so the caller's mode comes back here however the run ends.
+               const uint32_t caller_mxcsr = read_mxcsr();
+               auto           restore_mxcsr = scope_guard{ [caller_mxcsr]() { write_mxcsr(caller_mxcsr); } };
 #endif
                stack_allocator alt_stack(native_stack_bytes(sizeof...(Args)));
                using jit_fn_type =
@@ -569,6 +583,16 @@ namespace sysio { namespace vm {
       }
 
 #if SYS_VM_HAS_JIT_BACKEND && SYS_VM_TARGET_X86_64
+      /// Reads the SSE control and status register.
+      static uint32_t read_mxcsr() {
+         uint32_t value = 0;
+         asm volatile("stmxcsr %0" : "=m"(value));
+         return value;
+      }
+
+      /// Writes the SSE control and status register.
+      static void write_mxcsr(uint32_t value) { asm volatile("ldmxcsr %0" : : "m"(value)); }
+
       /* TODO abstract this and clean this up a bit, this really doesn't belong here */
       template <int Count>
       static native_value execute(native_value* data, native_value (*fun)(void*, void*), jit_execution_context* context,
@@ -676,7 +700,11 @@ namespace sysio { namespace vm {
 #endif
 
       host_type* _host                 = nullptr;
+      /// Call-depth levels left. During a run, generated code and host functions see the levels left to the active
+      /// frame, its own included; the x86_64 JIT stores its counter here before each host call.
       uint32_t   _remaining_call_depth = 0;
+      /// True while execute() runs, so a call from a host function takes a level below the host function's frame.
+      bool       _executing            = false;
 #if SYS_VM_HAS_AARCH64_JIT_BACKEND
       /// Timeout flag of the timed_run executing this context's generated code, or `never_timed_out`.
       const std::atomic<bool>* _timeout_flag = &never_timed_out;

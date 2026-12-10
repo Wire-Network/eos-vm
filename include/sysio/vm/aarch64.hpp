@@ -1020,7 +1020,7 @@ namespace sysio { namespace vm {
       static constexpr std::size_t initial_function_code_bytes        = 4096;
       static constexpr std::size_t function_code_growth_bytes         = 4096;
       static constexpr std::size_t function_code_margin_bytes         = 1024;
-      static constexpr std::size_t function_code_size_ratio           = 128;
+      static constexpr std::size_t function_code_size_ratio           = 144;
       static constexpr std::size_t local_zeroing_code_bytes           = 32;
       /// Farthest target, either way, of B.cond and CBZ/CBNZ (signed imm19 words) and of B and BL (signed imm26 words).
       static constexpr std::size_t conditional_branch_reach_bytes     = (std::size_t{ 1 } << 20) - 4;
@@ -1046,9 +1046,13 @@ namespace sysio { namespace vm {
       }
 
       /// Upper bound on the native code of a function with `source_bytes` of WASM body, and the size of its code
-      /// reservation. The most code measured per byte of a WASM instruction is 96 bytes: a dead host call staging eight
-      /// arguments in a frame of more than 4095 slots. A dead long call to a function with eight parameters in such a
-      /// frame measures 90. The margin covers the prologue and epilogue; finalize rejects a function past its bound.
+      /// reservation. Past eight arguments a call stages them, and probes the stack for them, in loops of fixed size,
+      /// so a call's code is bounded whatever its parameter count. With more than eight parameters, every immediate in
+      /// its longest form and helper addresses below 2^48, a call emits at most 72 instructions, including the push
+      /// of its result, for an import (2 bytes of WASM: 144 bytes each); 69 for a call past BL reach (2 bytes: 138); 65
+      /// for a call in reach (2 bytes: 130); and 79 for call_indirect (3 bytes: 105). No other instruction emits more
+      /// than 40 bytes per byte of WASM. The margin covers the prologue and epilogue; finalize rejects a function past
+      /// its bound.
       static std::size_t function_code_bound(std::size_t source_bytes) {
          constexpr std::size_t max_local_zeroing_bytes = 2 * max_unrolled_slot_count * local_zeroing_code_bytes;
          const std::size_t scaled_bytes = source_bytes * function_code_size_ratio;

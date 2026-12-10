@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -18,6 +19,8 @@
 #include <mutex>
 #include <set>
 #include <span>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -136,6 +139,20 @@ namespace sysio { namespace vm {
       /// Smallest alternate signal stack this library maps for a thread.
       inline constexpr std::size_t min_signal_stack_size = std::size_t{ 64 } * 1024;
 
+      /// The message of a strerror_r() that fills `buffer` and returns a status (XSI, Apple).
+      inline const char* strerror_r_message(int, const char* buffer) { return buffer; }
+      /// The message of a strerror_r() that returns it (GNU).
+      inline const char* strerror_r_message(const char* message, const char*) { return message; }
+
+      /// `step` followed by the description and number of `error_number`, for an exception or a log line.
+      inline std::string errno_message(std::string_view step, int error_number) {
+         constexpr std::size_t description_bytes = 256;
+         char                  buffer[description_bytes] = {};
+         const char* const     description =
+               strerror_r_message(::strerror_r(error_number, buffer, sizeof(buffer)), buffer);
+         return std::string(step) + ": " + description + " (errno " + std::to_string(error_number) + ")";
+      }
+
       /// Alternate signal stack of the calling thread, mapped on first use above a guard and unmapped when the thread
       /// exits. The VM signal handler runs on it, so it can still run once a mapped stack is exhausted.
       class thread_signal_stack {
@@ -148,64 +165,84 @@ namespace sysio { namespace vm {
          ~thread_signal_stack() {
             if (_mapping == nullptr)
                return;
-            stack_t current;
-            bool    registered = true;
-            if (::sigaltstack(nullptr, &current) == 0) {
-               registered = (current.ss_flags & SS_DISABLE) == 0 && current.ss_sp == stack_bottom();
-               stack_t disabled{};
-               disabled.ss_flags = SS_DISABLE;
-               if (registered && ::sigaltstack(&disabled, nullptr) == 0)
-                  registered = false;
-            }
-            if (registered) {
-               std::fputs("sys-vm: the alternate signal stack is still registered at thread exit; it stays mapped\n",
-                          stderr);
+            if (const int error_number = unregister()) {
+               const std::string message =
+                     errno_message("failed to unregister the alternate signal stack at thread exit", error_number);
+               std::fprintf(stderr, "sys-vm: %s; it stays mapped\n", message.c_str());
                return;
             }
             ::munmap(_mapping, _mapping_size);
          }
 
-         /// Registers this stack as the calling thread's alternate signal stack unless the thread already has one.
-         /// @return true when it was registered; the caller then calls release().
+         /// Registers this stack as the calling thread's alternate signal stack, unless the thread has one already.
+         /// @return true when it registered it; the caller then calls release().
+         /// @throws wasm_bad_alloc naming the step that failed and its errno.
          bool acquire() {
             stack_t current;
-            SYS_VM_ASSERT(::sigaltstack(nullptr, &current) == 0, wasm_bad_alloc, "failed to query the signal stack");
+            if (::sigaltstack(nullptr, &current) != 0)
+               throw wasm_bad_alloc{ errno_message("failed to query the alternate signal stack", errno) };
             if ((current.ss_flags & SS_DISABLE) == 0)
                return false;
             if (_mapping == nullptr)
                map();
             stack_t stack{};
             stack.ss_sp   = stack_bottom();
-            stack.ss_size = _mapping_size - stack_guard_size;
-            SYS_VM_ASSERT(::sigaltstack(&stack, nullptr) == 0, wasm_bad_alloc, "failed to register the signal stack");
+            stack.ss_size = stack_size();
+            if (::sigaltstack(&stack, nullptr) != 0)
+               throw wasm_bad_alloc{ errno_message("failed to register the alternate signal stack", errno) };
             return true;
          }
 
-         /// Unregisters the stack registered by acquire().
-         /// @return false when the kernel refuses; the stack then stays registered and mapped.
-         [[nodiscard]] bool release() {
-            stack_t disabled{};
-            disabled.ss_flags = SS_DISABLE;
-            return ::sigaltstack(&disabled, nullptr) == 0;
+         /// Unregisters the stack acquire() registered. A refusal leaves it registered and mapped, which is safe, so it
+         /// is reported on stderr instead of failing the run.
+         void release() {
+            if (const int error_number = unregister()) {
+               const std::string message =
+                     errno_message("failed to unregister the alternate signal stack after a run", error_number);
+               std::fprintf(stderr, "sys-vm: %s; it stays registered\n", message.c_str());
+            }
          }
 
        private:
+         /// Unregisters this stack if it is the calling thread's alternate signal stack; one that a host function
+         /// registered in its place stays.
+         /// @return 0, or the errno of the query or unregistration the kernel refused.
+         int unregister() {
+            stack_t current;
+            if (::sigaltstack(nullptr, &current) != 0)
+               return errno;
+            if ((current.ss_flags & SS_DISABLE) != 0 || current.ss_sp != stack_bottom())
+               return 0;
+            // Apple's libc refuses any request smaller than its MINSIGSTKSZ, SS_DISABLE included.
+            stack_t disabled{};
+            disabled.ss_sp    = stack_bottom();
+            disabled.ss_size  = stack_size();
+            disabled.ss_flags = SS_DISABLE;
+            return ::sigaltstack(&disabled, nullptr) == 0 ? 0 : errno;
+         }
+
          void map() {
-            const std::size_t pagesize   = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
-            const std::size_t stack_size = std::max(static_cast<std::size_t>(SIGSTKSZ), min_signal_stack_size);
-            const std::size_t size       = ((stack_size + pagesize - 1) & ~(pagesize - 1)) + stack_guard_size;
+            const std::size_t pagesize       = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
+            const std::size_t requested_size = std::max(static_cast<std::size_t>(SIGSTKSZ), min_signal_stack_size);
+            const std::size_t size           = ((requested_size + pagesize - 1) & ~(pagesize - 1)) + stack_guard_size;
             void*             mapping    = ::mmap(nullptr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            SYS_VM_ASSERT(mapping != MAP_FAILED, wasm_bad_alloc, "failed to map the signal stack");
+            if (mapping == MAP_FAILED)
+               throw wasm_bad_alloc{ errno_message("failed to map the alternate signal stack", errno) };
             if (::mprotect(static_cast<char*>(mapping) + stack_guard_size, size - stack_guard_size,
                            PROT_READ | PROT_WRITE) != 0) {
+               const int error_number = errno;
                ::munmap(mapping, size);
-               throw wasm_bad_alloc{ "failed to map the signal stack" };
+               throw wasm_bad_alloc{ errno_message("failed to make the alternate signal stack writable",
+                                                   error_number) };
             }
             _mapping      = mapping;
             _mapping_size = size;
          }
 
+         /// Lowest address of the stack, above its guard.
          void* stack_bottom() const { return static_cast<char*>(_mapping) + stack_guard_size; }
+         /// Bytes of the stack, its guard excluded.
+         std::size_t stack_size() const { return _mapping_size - stack_guard_size; }
 
          void*       _mapping      = nullptr;
          std::size_t _mapping_size = 0;
@@ -245,11 +282,13 @@ namespace sysio { namespace vm {
             flags |= MAP_NORESERVE;
 #endif
             void* mapping = ::mmap(nullptr, mapping_size, PROT_NONE, flags, -1, 0);
-            SYS_VM_ASSERT(mapping != MAP_FAILED, wasm_bad_alloc, "failed to map the native stack");
+            if (mapping == MAP_FAILED)
+               throw wasm_bad_alloc{ detail::errno_message("failed to map the native stack", errno) };
             void* stack = static_cast<char*>(mapping) + detail::stack_guard_size;
             if (::mprotect(stack, size, PROT_READ | PROT_WRITE) != 0) {
+               const int error_number = errno;
                ::munmap(mapping, mapping_size);
-               throw wasm_bad_alloc{ "failed to map the native stack" };
+               throw wasm_bad_alloc{ detail::errno_message("failed to make the native stack writable", error_number) };
             }
             _ptr  = stack;
             _size = size;
@@ -294,12 +333,12 @@ namespace sysio { namespace vm {
                   static_cast<char*>(top()) - saved_sp_slot_size,
                   [](void* data) { (*static_cast<decltype(guarded)*>(data))(); }, &guarded);
             stack_guard_range = previous_guard_range;
-            const bool released = !registered_signal_stack || detail::signal_stack.release();
-            // The run's own outcome comes first; a refused release is reported only when the run succeeded.
+            if (registered_signal_stack) {
+               detail::signal_stack.release();
+            }
             if (error) {
                std::rethrow_exception(std::move(error));
             }
-            SYS_VM_ASSERT(released, wasm_bad_alloc, "failed to unregister the signal stack");
             return;
          }
 #endif

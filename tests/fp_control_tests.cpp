@@ -82,9 +82,7 @@ TEST_CASE("Generated code and its host calls run in the default floating-point m
    host_fp_control = non_default;
    CHECK_THROWS_AS(bkend.call("env", observe_trap_export), wasm_interpreter_exception);
    CHECK(host_fp_control == default_fp_control);
-   // x86_64 restores MXCSR only when generated code returns; AArch64 restores FPCR however the run ends.
-   if constexpr (sys_vm_has_aarch64_jit_backend) {
-      CHECK((read_fp_control() & fp_control_mask) == non_default);
-   }
+   // The caller's mode comes back however the run ends.
+   CHECK((read_fp_control() & fp_control_mask) == non_default);
 }
 #endif

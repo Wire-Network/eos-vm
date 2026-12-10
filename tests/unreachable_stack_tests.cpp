@@ -5,6 +5,7 @@
 #include <catch2/catch.hpp>
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -32,10 +33,10 @@ constexpr uint32_t i32_operands_at_limit = 2048;
 
 const std::vector<uint8_t> i32_zero = wmb::i32_const(0);
 
-/// A module with one `() -> ()` function, exported as "f", whose instructions are `body`.
-std::vector<uint8_t> make_module(const std::vector<uint8_t>& body) {
+/// A module with one `() -> result` function, exported as "f", whose instructions are `body`.
+std::vector<uint8_t> make_module(const std::vector<uint8_t>& body, std::optional<uint8_t> result = std::nullopt) {
    wmb::module_spec mod;
-   mod.types = { { {}, std::nullopt } };
+   mod.types = { { {}, result } };
    mod.functions.push_back({ 0, {}, body });
    mod.exports.push_back({ "f", 0 });
    return wmb::build(mod);
@@ -193,5 +194,83 @@ BACKEND_TEST_CASE("Operands of unreachable code do not count toward the maximum 
       backend<std::nullptr_t, TestType> bkend(wasm, &wa);
       CHECK(bkend.get_module().maximum_stack == 0);
       CHECK_THROWS_AS(bkend("env", "f"), wasm_interpreter_exception);
+   }
+}
+
+namespace {
+
+/// A stack limit of `Bytes` bytes.
+template <std::uint32_t Bytes>
+struct byte_limit_options {
+   static constexpr std::uint32_t max_func_local_bytes = Bytes;
+};
+
+} // namespace
+
+VALIDATION_TEST_CASE("A result that no path delivers does not count toward the stack", "[unreachable_stack]") {
+   using O           = opcodes;
+   const uint8_t i64 = types::i64;
+   // One i32 operand fits, an i64 does not.
+   using four_bytes = byte_limit_options<4>;
+   struct shape {
+      const char*            description;
+      std::optional<uint8_t> result;
+      std::vector<uint8_t>   body;
+   };
+   // None delivers its result: each traps or branches back to a loop, and pushes nothing at all or one i32 condition.
+   const std::vector<shape> trapping = {
+      { "a function whose body traps", i64, { O::unreachable, O::end } },
+      { "a block whose body traps", std::nullopt, { O::block, i64, O::unreachable, O::end, O::drop, O::end } },
+      { "a loop whose body traps", std::nullopt, { O::loop, i64, O::unreachable, O::end, O::drop, O::end } },
+      { "an if whose arms trap", std::nullopt,
+        wmb::concat({ wmb::i32_const(0), { O::if_, i64, O::unreachable, O::else_, O::unreachable, O::end, O::drop,
+                                           O::end } }) },
+      { "a block whose only branch is unreachable", std::nullopt,
+        wmb::concat({ { O::block, i64, O::unreachable }, wmb::i64_const(0), { O::br, 0, O::end, O::drop, O::end } }) },
+      { "a loop whose only branch goes back to the loop", std::nullopt,
+        wmb::concat(
+              { { O::loop, i64 }, wmb::i32_const(0), { O::br_if, 0, O::unreachable, O::end, O::drop, O::end } }) },
+   };
+   for (const shape& s : trapping) {
+      INFO(s.description);
+      std::vector<uint8_t> wasm = make_module(s.body, s.result);
+      CHECK(validates<TestType, four_bytes>(wasm));
+      backend<std::nullptr_t, TestType> bkend(wasm, nullptr);
+      CHECK(bkend.get_module().maximum_stack <= 1);
+   }
+   {
+      std::vector<uint8_t> wasm = make_module({ O::unreachable, O::end }, i64);
+      backend<std::nullptr_t, TestType> bkend(wasm, nullptr);
+      CHECK(bkend.get_module().maximum_stack == 0);
+   }
+
+   // A result some path delivers counts, whether it falls through or a branch carries it.
+   struct delivered_shape {
+      const char*          description;
+      std::vector<uint8_t> body;
+   };
+   const std::vector<delivered_shape> delivered = {
+      { "a block that falls through", wmb::concat({ { O::block, i64 }, wmb::i64_const(0), { O::end } }) },
+      { "a block a branch leaves", wmb::concat({ { O::block, i64 }, wmb::i64_const(0), { O::br, 0, O::end } }) },
+      { "a block a conditional branch leaves",
+        wmb::concat(
+              { { O::block, i64 }, wmb::i64_const(0), wmb::i32_const(1), { O::br_if, 0, O::unreachable, O::end } }) },
+      { "a block a branch from a nested block leaves",
+        wmb::concat({ { O::block, i64, O::block, types::pseudo }, wmb::i64_const(0), { O::br, 1, O::end, O::unreachable,
+                                                                                        O::end } }) },
+      { "a block a br_table leaves",
+        wmb::concat({ { O::block, i64 }, wmb::i64_const(0), wmb::i32_const(0), { O::br_table, 0, 0, O::end } }) },
+      { "an if whose first arm falls through",
+        wmb::concat({ wmb::i32_const(0), { O::if_, i64 }, wmb::i64_const(0), { O::else_, O::unreachable, O::end } }) },
+      { "an if whose second arm falls through",
+        wmb::concat({ wmb::i32_const(0), { O::if_, i64, O::unreachable, O::else_ }, wmb::i64_const(0), { O::end } }) },
+      { "a loop that falls through", wmb::concat({ { O::loop, i64 }, wmb::i64_const(0), { O::end } }) },
+   };
+   for (const delivered_shape& d : delivered) {
+      INFO(d.description);
+      // The delivered result and one more i64 are live together: 16 bytes.
+      const std::vector<uint8_t> body = wmb::concat({ d.body, wmb::i64_const(0), { O::drop, O::drop, O::end } });
+      CHECK(validates<TestType, byte_limit_options<16>>(make_module(body)));
+      CHECK_FALSE(validates<TestType, byte_limit_options<15>>(make_module(body)));
    }
 }

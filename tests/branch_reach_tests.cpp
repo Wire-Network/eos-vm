@@ -142,44 +142,76 @@ std::vector<uint8_t> make_far_call_module() {
 /// reaches its call arguments through offsets of more than one instruction.
 constexpr uint32_t dense_calls  = 4000;
 constexpr uint32_t dense_locals = 8200;
+/// Parameters of the wide import: past the AArch64 JIT's unrolled argument staging, which then stages them in a loop.
+constexpr uint32_t dense_wide_params = 512;
+/// Parameters of the widest import: in a frame of `dense_locals`, every immediate of its call takes its longest form.
+constexpr uint32_t dense_widest_params = 8193;
 /// Nops in each of the two fillers of the dense module, which put the far callee past BL reach.
 constexpr uint32_t dense_filler_nops = 600000;
 /// Export names of the dense module.
-constexpr const char* dense_host_call_export     = "dense_host_call";
-constexpr const char* dense_far_call_export      = "dense_far_call";
-constexpr const char* dense_call_indirect_export = "dense_call_indirect";
+constexpr const char* dense_host_call_export               = "dense_host_call";
+constexpr const char* dense_wide_host_call_export          = "dense_wide_host_call";
+constexpr const char* dense_widest_host_call_export        = "dense_widest_host_call";
+constexpr const char* dense_widest_host_call_result_export = "dense_widest_host_call_result";
+constexpr const char* dense_far_call_export                = "dense_far_call";
+constexpr const char* dense_call_indirect_export           = "dense_call_indirect";
 
 /// Builds the shapes with the most AArch64 code per byte of WASM measured, each a function that starts with
-/// unreachable and then makes `dense_calls` dead calls with eight arguments:
-/// - dense_host_call: of an import (96 bytes of code per WASM byte);
-/// - dense_far_call: of a function past BL reach, so every call is long (90);
-/// - dense_call_indirect: through the table (73).
+/// unreachable and then makes `dense_calls` dead calls:
+/// - dense_host_call: of an import with eight parameters (96 bytes of code per WASM byte);
+/// - dense_wide_host_call: of an import with `dense_wide_params` parameters (138);
+/// - dense_widest_host_call: of an import with `dense_widest_params` parameters (142);
+/// - dense_widest_host_call_result: of such an import with a result, which the next call takes as its last argument
+///   (144, the most of any WASM byte);
+/// - dense_far_call: of a function with eight parameters past BL reach, so every call is long (90);
+/// - dense_call_indirect: of a function with eight parameters through the table (73).
 std::vector<uint8_t> make_dense_module() {
    using O                          = opcodes;
    constexpr uint32_t void_type     = 0; ///< () -> ()
    constexpr uint32_t wide_type     = 1; ///< (i32 x filler_callee_params) -> ()
+   constexpr uint32_t wider_type    = 2; ///< (i32 x dense_wide_params) -> ()
+   constexpr uint32_t widest_type   = 3; ///< (i32 x dense_widest_params) -> ()
+   constexpr uint32_t result_type   = 4; ///< (i32 x dense_widest_params) -> i32
    constexpr uint32_t wide_import   = 0;
-   constexpr uint32_t far_callee    = 6;
+   constexpr uint32_t wider_import  = 1;
+   constexpr uint32_t widest_import = 2;
+   constexpr uint32_t result_import = 3;
+   constexpr uint32_t far_callee    = 12;
    const std::vector<uint8_t> filler =
          wmb::concat({ std::vector<uint8_t>(dense_filler_nops, O::nop), { O::end } });
    auto dense = [](const std::vector<uint8_t>& call) {
       return wmb::concat({ { O::unreachable }, wmb::repeat(call, dense_calls), { O::end } });
    };
+   // Each call pops the previous call's result, then reaches the polymorphic base of the dead code.
+   const std::vector<uint8_t> dense_chain = wmb::concat(
+         { { O::unreachable }, wmb::repeat(wmb::op_index(O::call, result_import), dense_calls), { O::drop, O::end } });
    const std::vector<std::pair<uint32_t, uint8_t>> locals = { { dense_locals, types::i32 } };
    return wmb::build(
          { .types     = { { {}, std::nullopt },
-                          { std::vector<uint8_t>(filler_callee_params, types::i32), std::nullopt } },
-           .imports   = { { "env", "wide", wide_type } },
+                          { std::vector<uint8_t>(filler_callee_params, types::i32), std::nullopt },
+                          { std::vector<uint8_t>(dense_wide_params, types::i32), std::nullopt },
+                          { std::vector<uint8_t>(dense_widest_params, types::i32), std::nullopt },
+                          { std::vector<uint8_t>(dense_widest_params, types::i32), types::i32 } },
+           .imports   = { { "env", "wide", wide_type },
+                          { "env", "wider", wider_type },
+                          { "env", "widest", widest_type },
+                          { "env", "widest_result", result_type } },
            .functions = { { void_type, locals, dense(wmb::op_index(O::call, wide_import)) },
+                          { void_type, locals, dense(wmb::op_index(O::call, wider_import)) },
+                          { void_type, locals, dense(wmb::op_index(O::call, widest_import)) },
+                          { void_type, locals, dense_chain },
                           { void_type, locals, dense(wmb::op_index(O::call, far_callee)) },
                           { void_type, locals, dense({ O::call_indirect, wide_type, 0x00 }) },
                           { void_type, {}, filler },
                           { void_type, {}, filler },
                           { wide_type, {}, { O::end } } },
            .table     = { far_callee },
-           .exports   = { { dense_host_call_export, 1 },
-                          { dense_far_call_export, 2 },
-                          { dense_call_indirect_export, 3 } } });
+           .exports   = { { dense_host_call_export, 4 },
+                          { dense_wide_host_call_export, 5 },
+                          { dense_widest_host_call_export, 6 },
+                          { dense_widest_host_call_result_export, 7 },
+                          { dense_far_call_export, 8 },
+                          { dense_call_indirect_export, 9 } } });
 }
 
 } // namespace
@@ -228,7 +260,9 @@ BACKEND_TEST_CASE("Calls across more than 128 MiB of code run", "[branch_reach]"
 // The AArch64 JIT rejects a function whose code outgrows its bound, so these compile only while the bound covers them.
 BACKEND_TEST_CASE("The densest code per WASM byte stays within the code bound and runs", "[branch_reach]") {
    backend<std::nullptr_t, TestType> bkend(make_dense_module(), get_wasm_allocator());
-   for (const char* name : { dense_host_call_export, dense_far_call_export, dense_call_indirect_export }) {
+   for (const char* name :
+        { dense_host_call_export, dense_wide_host_call_export, dense_widest_host_call_export,
+          dense_widest_host_call_result_export, dense_far_call_export, dense_call_indirect_export }) {
       INFO(name);
       CHECK_THROWS_AS(bkend("env", name), wasm_interpreter_exception);
    }

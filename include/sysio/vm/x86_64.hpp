@@ -51,7 +51,8 @@ namespace sysio { namespace vm {
 
          // emit host functions
          const uint32_t num_imported = mod.get_imported_functions_size();
-         const std::size_t host_functions_size = (40 + 10 * Context::async_backtrace()) * num_imported;
+         const std::size_t host_functions_size =
+               (host_call_thunk_bytes + host_call_backtrace_bytes * Context::async_backtrace()) * num_imported;
          _code_start = _allocator.alloc<unsigned char>(host_functions_size);
          _code_end = _code_start + host_functions_size;
          // code already set
@@ -101,6 +102,9 @@ namespace sysio { namespace vm {
 
       static constexpr std::size_t max_prologue_size = 21;
       static constexpr std::size_t max_epilogue_size = 10;
+      /// Bytes of the thunk emit_host_call emits for an import, and the bytes it adds to keep an async backtrace.
+      static constexpr std::size_t host_call_thunk_bytes     = 46;
+      static constexpr std::size_t host_call_backtrace_bytes = 10;
       void emit_prologue(const func_type& /*ft*/, const guarded_vector<local_entry>& locals, uint32_t funcnum) {
          _ft = &_mod.types[_mod.functions[funcnum]];
          // FIXME: This is not a tight upper bound
@@ -2673,6 +2677,10 @@ namespace sysio { namespace vm {
             emit_bytes(0x48, 0x89, 0x27);
             extra = 8;
          }
+         // The call depth left to the host function's frame, for a call it makes back into the module.
+         // mov %ebx, remaining_call_depth_offset(%rdi)
+         emit_bytes(0x89, 0x9f);
+         emit_operand32(static_cast<uint32_t>(Context::remaining_call_depth_offset()));
          // mov $funcnum, %edx
          emit_bytes(0xba);
          emit_operand32(funcnum);

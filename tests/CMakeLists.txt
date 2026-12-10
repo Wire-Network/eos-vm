@@ -226,9 +226,10 @@ target_compile_options(fortified_exit_tests PRIVATE -O2 -U_FORTIFY_SOURCE -D_FOR
 # exit tests take it too, so a run that stops making progress fails instead of stalling the suite.
 set(UNIT_TESTS_TIMING_TIMEOUT_SECONDS 60)
 
-# The same tests with the VM signal handler leaving the alternate signal stack through sigreturn, as it does on Apple.
+# The same tests with the VM signal handler leaving the alternate signal stack through sigreturn, and with sigaltstack()
+# refusing requests smaller than Apple's MINSIGSTKSZ, as on Apple.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
-   add_executable(signal_landing_exit_tests main.cpp alternate_stack_exit_tests.cpp)
+   add_executable(signal_landing_exit_tests main.cpp alternate_stack_exit_tests.cpp apple_sigaltstack_rule.cpp)
    setup_vm_target(signal_landing_exit_tests)
    target_link_libraries(signal_landing_exit_tests sys-vm Catch2::Catch2)
    target_compile_definitions(signal_landing_exit_tests PUBLIC -DCATCH_CONFIG_NO_POSIX_SIGNALS

@@ -126,6 +126,134 @@ BACKEND_TEST_CASE("Call depth limits of zero, one and two are enforced alike", "
    }
 }
 
+// A host function's frame takes a level of the call depth, like a function of the module's, whether a module function
+// calls it or the embedder calls it directly; a call it makes back into the module needs one more, and gives it back
+// whether it runs or fails. Arguments are checked before the call depth.
+BACKEND_TEST_CASE("Host functions that call back into the module take a call-depth level", "[call_depth]") {
+   struct reentry_host;
+   using rhf_t     = sysio::vm::registered_host_functions<reentry_host>;
+   using backend_t = sysio::vm::backend<rhf_t, TestType, dynamic_options>;
+   struct reentry_host {
+      backend_t*  bkend             = nullptr;
+      bool        nested_ran        = false;
+      bool        second_nested_ran = false;
+      std::string wrong_args_detail;
+      /// Calls the module's leaf function and returns whether the call ran.
+      bool call_leaf() {
+         try {
+            bkend->call(*this, "env", "leaf");
+            return true;
+         } catch (const sysio::vm::exception&) { return false; }
+      }
+      /// Calls the leaf twice, recording whether each call ran.
+      void reenter() {
+         nested_ran        = call_leaf();
+         second_nested_ran = call_leaf();
+      }
+      /// Calls the leaf with an argument it does not take, recording the failure.
+      void reenter_wrong_args() {
+         try {
+            bkend->call(*this, "env", "leaf", uint32_t{ 0 });
+         } catch (const sysio::vm::exception& e) { wrong_args_detail = e.detail(); }
+      }
+   };
+   rhf_t::template add<&reentry_host::reenter>("env", "reenter");
+   rhf_t::template add<&reentry_host::reenter_wrong_args>("env", "reenter_wrong_args");
+
+   namespace wmb = wasm_module_builder;
+   using O       = opcodes;
+   // Functions 0 and 1 are the imports; 2 is a leaf; 3 calls import 0.
+   std::vector<uint8_t> wasm =
+         wmb::build({ .types     = { { {}, std::nullopt } },
+                      .imports   = { { "env", "reenter", 0 }, { "env", "reenter_wrong_args", 0 } },
+                      .functions = { { 0, {}, { O::end } }, { 0, {}, { O::call, 0, O::end } } },
+                      .exports   = { { "reenter", 0 },
+                                     { "reenter_wrong_args", 1 },
+                                     { "leaf", 2 },
+                                     { "via_module", 3 } } });
+   wasm_allocator wa;
+   reentry_host   host;
+   backend_t      bkend(wasm, nullptr, dynamic_options{ 251 });
+   host.bkend = &bkend;
+   bkend.set_wasm_allocator(&wa);
+   rhf_t::resolve(bkend.get_module());
+
+   struct reentry_case {
+      const char*   entry;
+      std::uint32_t limit;
+      bool          nested_runs;
+   };
+   // Frames: the host function directly, then the leaf; or the module function, the host function and the leaf.
+   const std::vector<reentry_case> cases = {
+      { "reenter", 1, false }, { "reenter", 2, true }, { "via_module", 2, false }, { "via_module", 3, true },
+   };
+   for (const reentry_case& c : cases) {
+      INFO(c.entry << " at limit " << c.limit);
+      bkend.initialize(&host, dynamic_options{ c.limit });
+      host.nested_ran        = !c.nested_runs;
+      host.second_nested_ran = !c.nested_runs;
+      CHECK_NOTHROW(bkend.call(host, "env", c.entry));
+      CHECK(host.nested_ran == c.nested_runs);
+      CHECK(host.second_nested_ran == c.nested_runs);
+      if constexpr (TestType::is_jit) {
+         const char*   context   = reinterpret_cast<const char*>(&bkend.get_context());
+         std::uint32_t remaining = 0;
+         std::memcpy(&remaining, context + jit_execution_context<rhf_t>::remaining_call_depth_offset(),
+                     sizeof(remaining));
+         CHECK(remaining == c.limit);
+      }
+   }
+
+   // With no level left, a call with arguments its function does not take fails on its arguments.
+   bkend.initialize(&host, dynamic_options{ 1 });
+   CHECK_NOTHROW(bkend.call(host, "env", "reenter_wrong_args"));
+   CHECK(host.wrong_args_detail == "wrong number of arguments");
+}
+
+#if SYS_VM_HAS_JIT_BACKEND
+// At the largest limit, a host function's call back into the module takes one level and gives it back. Both entries
+// dispatch straight to imports, so no native stack is sized for the limit.
+TEST_CASE("A call back into the module at the largest call depth limit takes one level", "[call_depth]") {
+   struct counter_host;
+   using rhf_t     = sysio::vm::registered_host_functions<counter_host>;
+   using backend_t = sysio::vm::backend<rhf_t, jit, dynamic_options>;
+   using context_t = jit_execution_context<rhf_t>;
+   struct counter_host {
+      backend_t*    bkend      = nullptr;
+      std::uint32_t seen_depth = 0;
+      /// The context's call-depth counter.
+      std::uint32_t remaining() const {
+         std::uint32_t value = 0;
+         std::memcpy(&value,
+                     reinterpret_cast<const char*>(&bkend->get_context()) + context_t::remaining_call_depth_offset(),
+                     sizeof(value));
+         return value;
+      }
+      void reenter() { bkend->call(*this, "env", "observe"); }
+      void observe() { seen_depth = remaining(); }
+   };
+   rhf_t::add<&counter_host::reenter>("env", "reenter");
+   rhf_t::add<&counter_host::observe>("env", "observe");
+   constexpr std::uint32_t largest_limit = std::numeric_limits<std::uint32_t>::max();
+
+   namespace wmb = wasm_module_builder;
+   std::vector<uint8_t> wasm = wmb::build({ .types   = { { {}, std::nullopt } },
+                                            .imports = { { "env", "reenter", 0 }, { "env", "observe", 0 } },
+                                            .exports = { { "reenter", 0 }, { "observe", 1 } } });
+   wasm_allocator wa;
+   counter_host   host;
+   backend_t      bkend(wasm, nullptr, dynamic_options{ largest_limit });
+   host.bkend = &bkend;
+   bkend.set_wasm_allocator(&wa);
+   bkend.initialize(&host);
+   rhf_t::resolve(bkend.get_module());
+
+   CHECK_NOTHROW(bkend.call(host, "env", "reenter"));
+   CHECK(host.seen_depth == largest_limit - 1);
+   CHECK(host.remaining() == largest_limit);
+}
+#endif
+
 #if SYS_VM_HAS_JIT_BACKEND
 // The interpreter allocates its call stack for the whole limit up front, so it is not run at this limit here. The
 // x86_64 JIT reserves, without committing, hundreds of GiB of native stack for it; the AArch64 JIT, whose frames take
