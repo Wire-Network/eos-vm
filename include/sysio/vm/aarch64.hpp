@@ -984,6 +984,8 @@ namespace sysio { namespace vm {
       /// Slot runs (call arguments, prologue locals) up to this length are unrolled; longer runs use a loop, so the
       /// code for one call or prologue does not grow with the parameter or local count.
       static constexpr uint32_t    max_unrolled_slot_count            = 8;
+      /// Loop runs between timeout polls in frame setup and argument staging.
+      static constexpr uint32_t    loop_poll_interval                 = 4096;
       static constexpr uint32_t    max_scaled_unsigned_x_offset_bytes = 4095 * local_slot_bytes;
       static constexpr uint32_t    condition_eq                       = 0;
       static constexpr uint32_t    condition_ne                       = 1;
@@ -1037,6 +1039,15 @@ namespace sysio { namespace vm {
          constexpr std::size_t offset = Context::remaining_call_depth_offset();
          static_assert((offset % 4) == 0, "AArch64 JIT call-depth counter must be 4-byte aligned");
          static_assert(offset <= 4095 * 4, "AArch64 JIT call-depth counter must fit unsigned W load/store offset");
+         return static_cast<uint32_t>(offset);
+      }
+
+      /// Returns the execution-context byte offset of the timeout flag pointer.
+      static constexpr uint32_t timeout_flag_offset() {
+         constexpr std::size_t offset = Context::timeout_flag_offset();
+         static_assert((offset % local_slot_bytes) == 0, "AArch64 JIT timeout flag pointer must be 8-byte aligned");
+         static_assert(offset <= max_scaled_unsigned_x_offset_bytes,
+                       "AArch64 JIT timeout flag pointer must fit unsigned X load offset");
          return static_cast<uint32_t>(offset);
       }
 
@@ -1137,16 +1148,37 @@ namespace sysio { namespace vm {
 
       /// Emits a loop over `count` 8-byte slots: each iteration stores the value at `sequence_reg0` (or zero when
       /// `copy` is false) to `sequence_reg1`, then advances `sequence_reg0` by `src_step` and `sequence_reg1` by
-      /// `dst_step` bytes. The caller sets both pointers; the loop clobbers them, scratch0 and scratch1.
+      /// `dst_step` bytes. The caller sets both pointers; the loop clobbers them and the registers of
+      /// emit_polled_loop.
       void emit_slot_loop(uint32_t count, bool copy, int32_t src_step, int32_t dst_step) {
-         emit_mov_w_imm(count, scratch1);
-         void* loop_start = _code;
-         if (copy) {
-            emit_ldr_x_post_index(scratch0, sequence_reg0, src_step);
-         }
-         emit_str_x_post_index(copy ? scratch0 : zero_reg, sequence_reg1, dst_step);
+         emit_polled_loop(count, [&]() {
+            if (copy) {
+               emit_ldr_x_post_index(scratch0, sequence_reg0, src_step);
+            }
+            emit_str_x_post_index(copy ? scratch0 : zero_reg, sequence_reg1, dst_step);
+         });
+      }
+
+      /// Emits `count` (at least 1) runs of the code `emit_run` emits, polling the timeout after every
+      /// `loop_poll_interval` runs and after the last, so a long frame setup stops at the deadline. The code size is
+      /// constant and a run costs what it did without the polls. scratch1 counts the polls left and scratch3 the runs
+      /// before the next; the poll uses scratch2 and reads the context from x0, which holds it in the prologue and
+      /// after emit_enter_call, where the loops run.
+      template <typename EmitRun>
+      void emit_polled_loop(uint32_t count, EmitRun&& emit_run) {
+         SYS_VM_ASSERT(count > 0, wasm_parse_exception, "AArch64 JIT loop needs a run");
+         const uint64_t poll_count = (uint64_t{ count } + loop_poll_interval - 1) / loop_poll_interval;
+         const uint32_t first_runs = count - static_cast<uint32_t>((poll_count - 1) * loop_poll_interval);
+         emit_mov_w_imm(static_cast<uint32_t>(poll_count), scratch1);
+         emit_mov_w_imm(first_runs, scratch3);
+         void* run = _code;
+         emit_run();
+         emit_subs_w_imm(scratch3, scratch3, 1);
+         fix_branch(emit_b_cond_placeholder(condition_ne), run);
+         emit_context_timeout_check(scratch2);
+         emit_mov_w_imm(loop_poll_interval, scratch3);
          emit_subs_w_imm(scratch1, scratch1, 1);
-         fix_branch(emit_b_cond_placeholder(condition_ne), loop_start);
+         fix_branch(emit_b_cond_placeholder(condition_ne), run);
       }
 
       /// Emits a 32-bit register compare.
@@ -1182,12 +1214,10 @@ namespace sysio { namespace vm {
       /// chunk at a time and stores to each new SP, so the stack is touched in order and no guard page is skipped.
       void emit_sub_sp_bytes(uint32_t byte_count) {
          if (byte_count > max_aligned_sp_adjustment_bytes) {
-            emit_mov_w_imm(byte_count / max_aligned_sp_adjustment_bytes, sequence_reg0);
-            void* probe_loop = _code;
-            emit_sub_sp_imm(max_aligned_sp_adjustment_bytes);
-            emit_str_x_unsigned(zero_reg, stack_reg, 0);
-            emit_subs_w_imm(sequence_reg0, sequence_reg0, 1);
-            fix_branch(emit_b_cond_placeholder(condition_ne), probe_loop);
+            emit_polled_loop(byte_count / max_aligned_sp_adjustment_bytes, [&]() {
+               emit_sub_sp_imm(max_aligned_sp_adjustment_bytes);
+               emit_str_x_unsigned(zero_reg, stack_reg, 0);
+            });
             byte_count %= max_aligned_sp_adjustment_bytes;
          }
          if (byte_count > 0) {
@@ -1489,6 +1519,10 @@ namespace sysio { namespace vm {
 
       /// Raises the WASM unreachable trap without unwinding through the generated frame.
       static void on_unreachable() { vm::throw_<wasm_interpreter_exception>("unreachable"); }
+
+      /// Raises the timeout once generated code has seen the run's timeout flag set, which is never cleared during the
+      /// run.
+      [[noreturn]] static void on_timeout() { vm::throw_<timeout_exception>("execution timed out"); }
 
       /// Raises the generated-call depth trap without returning through generated code.
       [[noreturn]] static void on_call_depth_exceeded() {
@@ -1918,6 +1952,17 @@ namespace sysio { namespace vm {
 
       /// Emits a sampled timeout poll before generated control flow can continue branching.
       void emit_timeout_check() { emit_call_helper(&check_timeout); }
+
+      /// Emits an unsampled timeout poll: reads the run's timeout flag through the context in x0, using `reg`, and
+      /// raises the timeout once it is set. Three instructions when it is clear.
+      void emit_context_timeout_check(uint32_t reg) {
+         constexpr uint32_t ldrb_w_unsigned_offset = 0x39400000u;
+         emit_ldr_x_unsigned(reg, return_reg, timeout_flag_offset());
+         emit_memory_op_zero_offset(ldrb_w_unsigned_offset, reg, reg);
+         const branch_t not_timed_out = emit_cbz_placeholder(reg);
+         emit_call_helper(&on_timeout);
+         fix_branch(not_timed_out, _code);
+      }
 
       /// Emits a placeholder unconditional B instruction.
       branch_t emit_b_placeholder() {

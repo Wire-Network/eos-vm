@@ -127,15 +127,27 @@ namespace sysio { namespace vm {
    // regular program stack, does nothing and returns nullptr.
    class stack_allocator {
     public:
+      /// Stack kept for host functions below the generated code's frames; also the largest size run on the caller's
+      /// stack.
+      static constexpr std::size_t host_stack_size = std::size_t{ 4 } * 1024 * 1024;
+
+      /// Maps a stack of `min_size` bytes, rounded up to whole pages, plus host_stack_size when `min_size` exceeds
+      /// host_stack_size.
+      /// @throws wasm_bad_alloc when that size overflows or the stack cannot be mapped.
       explicit stack_allocator(std::size_t min_size) {
-         if (min_size > 4 * 1024 * 1024) {
-            std::size_t pagesize = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
-            _size                = ((min_size + pagesize - 1) & ~(pagesize - 1)) + 4 * 1024 * 1024;
-            int flags            = MAP_PRIVATE | MAP_ANONYMOUS;
+         if (min_size > host_stack_size) {
+            const std::size_t pagesize = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
+            std::size_t       rounded  = 0;
+            SYS_VM_ASSERT(!__builtin_add_overflow(min_size, pagesize - 1, &rounded) &&
+                                !__builtin_add_overflow(rounded & ~(pagesize - 1), host_stack_size, &_size),
+                          wasm_bad_alloc, "native stack size overflows");
+            int flags = MAP_PRIVATE | MAP_ANONYMOUS;
 #ifdef MAP_STACK
             flags |= MAP_STACK;
 #endif
-            _ptr = ::mmap(nullptr, _size, PROT_READ | PROT_WRITE, flags, -1, 0);
+            void* mapping = ::mmap(nullptr, _size, PROT_READ | PROT_WRITE, flags, -1, 0);
+            SYS_VM_ASSERT(mapping != MAP_FAILED, wasm_bad_alloc, "failed to map the native stack");
+            _ptr = mapping;
          }
       }
       ~stack_allocator() {
@@ -227,8 +239,8 @@ namespace sysio { namespace vm {
       }
 #endif
 
-      void*       _ptr = nullptr;
-      std::size_t _size;
+      void*       _ptr  = nullptr;
+      std::size_t _size = 0;
    };
 
    class contiguous_allocator {

@@ -17,6 +17,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -295,6 +296,10 @@ namespace sysio { namespace vm {
       static constexpr std::size_t remaining_call_depth_offset() {
          return offsetof(jit_execution_context, _remaining_call_depth);
       }
+#if SYS_VM_HAS_AARCH64_JIT_BACKEND
+      /// Returns the byte offset of the timeout flag pointer the AArch64 JIT polls.
+      static constexpr std::size_t timeout_flag_offset() { return offsetof(jit_execution_context, _timeout_flag); }
+#endif
 #if defined(__clang__)
 #   pragma clang diagnostic pop
 #elif defined(__GNUC__)
@@ -346,13 +351,22 @@ namespace sysio { namespace vm {
          auto saved_host                 = _host;
          auto saved_os_size              = get_operand_stack().size();
          auto saved_remaining_call_depth = _remaining_call_depth;
+#if SYS_VM_HAS_AARCH64_JIT_BACKEND
+         const std::atomic<bool>* const saved_timeout_flag = _timeout_flag;
+#endif
          auto g                          = scope_guard([&]() {
             _host                 = saved_host;
             _remaining_call_depth = saved_remaining_call_depth;
+#if SYS_VM_HAS_AARCH64_JIT_BACKEND
+            _timeout_flag = saved_timeout_flag;
+#endif
             get_operand_stack().eat(saved_os_size);
          });
 
          _host = host;
+#if SYS_VM_HAS_AARCH64_JIT_BACKEND
+         _timeout_flag = active_timed_run_has_timed_out ? active_timed_run_has_timed_out : &never_timed_out;
+#endif
 
          const auto& ft = _mod->jit_mod->get_function_type(func_index);
          this->type_check_args(ft, std::forward<Args>(args)...); // args not modified by type_check_args
@@ -611,10 +625,19 @@ namespace sysio { namespace vm {
          std::memcpy(&result, &arg0, sizeof(result));
          return result;
       }
+
+      /// Timeout flag of a run outside any timed_run; never set.
+      static inline const std::atomic<bool> never_timed_out{ false };
+      static_assert(sizeof(std::atomic<bool>) == 1 && std::atomic<bool>::is_always_lock_free,
+                    "AArch64 JIT reads the timeout flag as one byte");
 #endif
 
       host_type* _host                 = nullptr;
       uint32_t   _remaining_call_depth = 0;
+#if SYS_VM_HAS_AARCH64_JIT_BACKEND
+      /// Timeout flag of the timed_run executing this context's generated code, or `never_timed_out`.
+      const std::atomic<bool>* _timeout_flag = &never_timed_out;
+#endif
    };
 
    template <typename Host>

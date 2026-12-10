@@ -4,8 +4,13 @@
 #include <catch2/catch.hpp>
 
 #include <csignal>
+#include <cstdint>
 #include <cstring>
+#include <fstream>
+#include <limits>
 #include <pthread.h>
+#include <sys/resource.h>
+#include <unistd.h>
 
 using namespace sysio;
 using namespace sysio::vm;
@@ -245,4 +250,39 @@ TEST_CASE("Destroying disabled JIT code re-enables pages before returning them t
 #else
    SUCCEED("No native code stub is defined for this architecture");
 #endif
+}
+
+#if defined(__linux__)
+TEST_CASE("stack_allocator throws when the stack cannot be mapped", "[stack_allocator]") {
+   // Leave 1 GiB of address space above what the process maps now, then ask for a 2 GiB stack.
+   const std::size_t pagesize     = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
+   std::size_t       mapped_pages = 0;
+   std::ifstream("/proc/self/statm") >> mapped_pages;
+   REQUIRE(mapped_pages != 0);
+   const rlim_t      headroom   = rlim_t{ 1 } << 30;
+   const std::size_t stack_size = std::size_t{ 2 } << 30;
+
+   rlimit original;
+   REQUIRE(getrlimit(RLIMIT_AS, &original) == 0);
+   rlimit limited   = original;
+   limited.rlim_cur = mapped_pages * pagesize + headroom;
+   if (original.rlim_max != RLIM_INFINITY && limited.rlim_cur > original.rlim_max)
+      limited.rlim_cur = original.rlim_max;
+   REQUIRE(setrlimit(RLIMIT_AS, &limited) == 0);
+   auto restore = scope_guard{ [&original]() { setrlimit(RLIMIT_AS, &original); } };
+
+   CHECK_THROWS_AS(stack_allocator(stack_size), wasm_bad_alloc);
+}
+#endif
+
+TEST_CASE("stack_allocator throws when the stack size overflows", "[stack_allocator]") {
+   CHECK_THROWS_AS(stack_allocator(std::numeric_limits<std::size_t>::max()), wasm_bad_alloc);
+   CHECK_THROWS_AS(stack_allocator(std::numeric_limits<std::size_t>::max() - stack_allocator::host_stack_size),
+                   wasm_bad_alloc);
+}
+
+TEST_CASE("stack_allocator maps only stacks larger than the host stack size", "[stack_allocator]") {
+   CHECK(stack_allocator(stack_allocator::host_stack_size).top() == nullptr);
+   stack_allocator mapped(stack_allocator::host_stack_size + 1);
+   CHECK(mapped.top() != nullptr);
 }

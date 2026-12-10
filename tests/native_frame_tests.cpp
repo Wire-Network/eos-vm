@@ -117,7 +117,54 @@ std::vector<uint8_t> make_many_locals_module() {
            .exports   = { { many_locals_export, 1 } } });
 }
 
+/// Locals of the function whose frame setup spans many timeout polls: its probes and zeroing each run in chunks.
+constexpr uint32_t polled_frame_local_count = 2100000;
+/// Locals the zeroing check reads and then dirties: every `zeroing_sample_stride`-th one and the last.
+constexpr uint32_t zeroing_sample_stride = 1000;
+/// Value the zeroing check leaves in the locals it reads.
+constexpr int64_t dirty_local_value = 0x55;
+/// Export of the module that calls the zeroing check twice at the same depth and returns the second sum.
+constexpr const char* zeroed_twice_export = "zeroed_twice";
+
+/// Calls at most this deep, so the native stack budget of the huge frame stays small.
+struct shallow_call_options {
+   static constexpr std::uint32_t max_call_depth = 2;
+};
+
+/// Builds a module whose () -> i64 function declares `polled_frame_local_count` i64 locals, returns the sum of the
+/// sampled ones, and sets them to `dirty_local_value`; the export calls it twice and returns the second sum.
+std::vector<uint8_t> make_polled_frame_module() {
+   using O = opcodes;
+   std::vector<uint32_t> samples;
+   for (uint32_t i = 0; i < polled_frame_local_count; i += zeroing_sample_stride)
+      samples.push_back(i);
+   samples.push_back(polled_frame_local_count - 1);
+
+   std::vector<uint8_t> check = wmb::i64_const(0);
+   for (uint32_t local : samples) {
+      const std::vector<uint8_t> add = wmb::concat({ wmb::op_index(O::get_local, local), { O::i64_add } });
+      check.insert(check.end(), add.begin(), add.end());
+   }
+   for (uint32_t local : samples) {
+      const std::vector<uint8_t> dirty =
+            wmb::concat({ wmb::i64_const(dirty_local_value), wmb::op_index(O::set_local, local) });
+      check.insert(check.end(), dirty.begin(), dirty.end());
+   }
+   check.push_back(O::end);
+   return wmb::build({ .types     = { { {}, types::i64 } },
+                       .functions = { { 0, { { polled_frame_local_count, types::i64 } }, check },
+                                      { 0, {}, { O::call, 0x00, O::drop, O::call, 0x00, O::end } } },
+                       .exports   = { { zeroed_twice_export, 1 } } });
+}
+
 } // namespace
+
+BACKEND_TEST_CASE("A frame whose setup spans many timeout polls starts its locals at zero", "[native_frame]") {
+   backend<std::nullptr_t, TestType, shallow_call_options> bkend(make_polled_frame_module(), get_wasm_allocator());
+   const std::optional<operand_stack_elem> sum = bkend.call_with_return("env", zeroed_twice_export);
+   REQUIRE(sum);
+   CHECK(sum->to_i64() == 0);
+}
 
 BACKEND_TEST_CASE("Functions with too many locals for a JIT frame are rejected by every JIT", "[native_frame]") {
    CHECK(compiles<TestType>(make_locals_module(largest_accepted_local_count)));
