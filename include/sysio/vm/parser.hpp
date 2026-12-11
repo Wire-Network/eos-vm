@@ -611,8 +611,8 @@ namespace sysio { namespace vm {
          uint32_t label_result;
          bool is_if;
          std::variant<label_t, std::vector<branch_t>> relocations;
-         /// True once reachable code branches to the end of this block or if, or falls from an if's first arm into
-         /// its else.
+         /// True once reachable code branches to the end of this block or if with a counted result, or falls from an
+         /// if's first arm into its else with one.
          bool end_reached = false;
       };
 
@@ -679,9 +679,16 @@ namespace sysio { namespace vm {
          /// True when the top of the stack is the polymorphic base left by unreachable code.
          bool at_polymorphic_base() const { return !state.empty() && state.back() == unreachable_tag; }
          void top(uint8_t expected) {
-            // Constrain the top of the stack if it was any_type or unreachable_tag.
+            // Constrain the top of the stack if it was any_type or unreachable_tag. A value that did not count still
+            // does not.
+            const bool counted = state.back() == unreachable_tag || charged.back();
             pop(expected);
-            push(expected);
+            push(expected, counted);
+         }
+         /// True when reachable code here hands on a value of the scope's result type `result` that counts, or the
+         /// scope has none: a result some path delivers, and not one no path delivers.
+         bool delivers(uint8_t result) const {
+            return reachable() && (result == types::pseudo || (!charged.empty() && charged.back()));
          }
          /// Drops the operands of the current scope and makes the rest of it unreachable. Idempotent within a scope.
          void start_unreachable() {
@@ -795,7 +802,8 @@ namespace sysio { namespace vm {
             std::visit(overloaded{ [&](label_t target) { code_writer.fix_branch(address, target); },
                                    [&](std::vector<branch_t>& relocations) {
                                       relocations.push_back(address);
-                                      branch_target.end_reached = branch_target.end_reached || op_stack.reachable();
+                                      branch_target.end_reached =
+                                            branch_target.end_reached || op_stack.delivers(branch_target.label_result);
                                    } },
                branch_target.relocations);
          };
@@ -837,9 +845,11 @@ namespace sysio { namespace vm {
                }
             }
             // A scope's result counts toward the stack only when some path delivers it: a fall through or a branch to
-            // the end. A function's result goes to its caller.
-            const bool result_delivered =
-                  pc_stack.size() > 1 && (op_stack.reachable() || pc_stack.back().end_reached);
+            // the end with a value that counts, which a nested result no path delivers is not. A function's result goes
+            // to its caller.
+            const pc_element_t& scope            = pc_stack.back();
+            const bool          result_delivered =
+                  pc_stack.size() > 1 && (op_stack.delivers(scope.expected_result) || scope.end_reached);
             op_stack.pop_scope(pc_stack.back().expected_result, result_delivered);
             pc_stack.pop_back();
          };
@@ -919,8 +929,8 @@ namespace sysio { namespace vm {
                   auto& old_index = pc_stack.back();
                   SYS_VM_ASSERT(old_index.is_if, wasm_parse_exception, "else outside if");
                   auto& relocations = std::get<std::vector<branch_t>>(old_index.relocations);
-                  // The first arm falls into the end when it ends reachable.
-                  old_index.end_reached = old_index.end_reached || op_stack.reachable();
+                  // The first arm falls into the end when it ends reachable with a result that counts.
+                  old_index.end_reached = old_index.end_reached || op_stack.delivers(old_index.expected_result);
                   // reset the operand stack to the same state as the if
                   op_stack.pop(old_index.expected_result);
                   op_stack.pop_scope();

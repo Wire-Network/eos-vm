@@ -919,12 +919,12 @@ namespace sysio { namespace vm {
 
          const std::size_t function_source_bytes =
                funcnum < _module.code.size() ? _module.code[funcnum].size : _source_bytes;
-         const std::size_t function_bytes = function_code_bound(function_source_bytes);
-         _function_index                  = funcnum;
-         _code_start                      = _allocator.alloc<unsigned char>(function_bytes);
-         _code                            = _code_start;
-         _code_end                        = _code_start + function_bytes;
-         _code_bound_end                  = _code_end;
+         _function_index   = funcnum;
+         _code_bound_bytes = function_code_bound(function_source_bytes);
+         // The reservation grows with the code emitted; the bound only decides branch forms and the final check.
+         _code_start = _allocator.alloc<unsigned char>(initial_function_code_bytes);
+         _code       = _code_start;
+         _code_end   = _code_start + initial_function_code_bytes;
 
          emit_u32(0xa9bf7bfdu); // stp x29, x30, [sp, #-16]!
          emit_u32(0x910003fdu); // mov x29, sp
@@ -958,7 +958,8 @@ namespace sysio { namespace vm {
       /// Returns the unused tail of the function's code reservation and records the function's native offset. Code past
       /// the function's bound could leave a branch or call judged in reach out of it, so it fails the module.
       void finalize(function_body& body) {
-         SYS_VM_ASSERT(_code <= _code_bound_end, wasm_parse_exception, "AArch64 JIT function code exceeds its bound");
+         SYS_VM_ASSERT(emitted_code_bytes() <= _code_bound_bytes, wasm_parse_exception,
+                       "AArch64 JIT function code exceeds its bound");
          _allocator.reclaim(_code, _code_end - _code);
          body.jit_code_offset =
                static_cast<unsigned char*>(_code_start) - static_cast<unsigned char*>(_code_segment_base);
@@ -1017,6 +1018,7 @@ namespace sysio { namespace vm {
       static constexpr uint32_t    condition_le                       = 13;
       /// Flips a condition code (other than AL/NV) to its inverse.
       static constexpr uint32_t    condition_inverse_bit              = 1;
+      /// Code reservation a function starts with, and the least it grows by when its code outgrows it.
       static constexpr std::size_t initial_function_code_bytes        = 4096;
       static constexpr std::size_t function_code_growth_bytes         = 4096;
       static constexpr std::size_t function_code_margin_bytes         = 1024;
@@ -1045,14 +1047,14 @@ namespace sysio { namespace vm {
          return (size + T{ 15 }) & ~T{ 15 };
       }
 
-      /// Upper bound on the native code of a function with `source_bytes` of WASM body, and the size of its code
-      /// reservation. Past eight arguments a call stages them, and probes the stack for them, in loops of fixed size,
-      /// so a call's code is bounded whatever its parameter count. With more than eight parameters, every immediate in
-      /// its longest form and helper addresses below 2^48, a call emits at most 72 instructions, including the push
-      /// of its result, for an import (2 bytes of WASM: 144 bytes each); 69 for a call past BL reach (2 bytes: 138); 65
-      /// for a call in reach (2 bytes: 130); and 79 for call_indirect (3 bytes: 105). No other instruction emits more
-      /// than 40 bytes per byte of WASM. The margin covers the prologue and epilogue; finalize rejects a function past
-      /// its bound.
+      /// Upper bound on the native code of a function with `source_bytes` of WASM body, by which branch and call forms
+      /// are chosen; the code reservation grows with the code instead. Past eight arguments a call stages them, and
+      /// probes the stack for them, in loops of fixed size, so a call's code is bounded whatever its parameter count.
+      /// With more than eight parameters, every immediate in its longest form and helper addresses below 2^48, a call
+      /// emits at most 72 instructions, including the push of its result, for an import (2 bytes of WASM: 144 bytes
+      /// each); 69 for a call past BL reach (2 bytes: 138); 65 for a call in reach (2 bytes: 130); and 79 for
+      /// call_indirect (3 bytes: 105). No other instruction emits more than 40 bytes per byte of WASM. The margin
+      /// covers the prologue and epilogue; finalize rejects a function past its bound.
       static std::size_t function_code_bound(std::size_t source_bytes) {
          constexpr std::size_t max_local_zeroing_bytes = 2 * max_unrolled_slot_count * local_zeroing_code_bytes;
          const std::size_t scaled_bytes = source_bytes * function_code_size_ratio;
@@ -1066,8 +1068,12 @@ namespace sysio { namespace vm {
          if (backward) {
             return static_cast<std::size_t>(_code - _code_start) > reach;
          }
-         return _code >= _code_bound_end || static_cast<std::size_t>(_code_bound_end - _code) > reach;
+         const std::size_t emitted = emitted_code_bytes();
+         return emitted >= _code_bound_bytes || _code_bound_bytes - emitted > reach;
       }
+
+      /// Bytes of the current function's code emitted so far.
+      std::size_t emitted_code_bytes() const { return static_cast<std::size_t>(_code - _code_start); }
 
       /// Records a parameter count of a compiled function or call target for the native stack budget.
       void record_param_count(std::size_t param_count) {
@@ -2065,12 +2071,12 @@ namespace sysio { namespace vm {
 
       /// Upper bound on the distance from here to the start of internal function `funcnum`, emitted after this one.
       std::size_t forward_call_bound(uint32_t funcnum) const {
-         if (_code >= _code_bound_end) {
+         const std::size_t emitted = emitted_code_bytes();
+         if (emitted >= _code_bound_bytes) {
             return std::numeric_limits<std::size_t>::max();
          }
          const uint32_t callee = funcnum - _module.get_imported_functions_size();
-         return static_cast<std::size_t>(_code_bound_end - _code) +
-                (_code_bound_prefix[callee] - _code_bound_prefix[_function_index + 1]);
+         return (_code_bound_bytes - emitted) + (_code_bound_prefix[callee] - _code_bound_prefix[_function_index + 1]);
       }
 
       /// Emits an indirect branch-and-link through an X register.
@@ -2537,8 +2543,8 @@ namespace sysio { namespace vm {
       std::vector<std::vector<branch_t>> _pending_calls;
       /// Index among the defined functions of the function being emitted.
       uint32_t _function_index = 0;
-      /// End of the current function's code bound (its reservation); no label of the function lies beyond it.
-      unsigned char* _code_bound_end = nullptr;
+      /// Code bound of the current function, in bytes from its start; no label of the function lies beyond it.
+      std::size_t _code_bound_bytes = 0;
       /// Entry i is the sum of the code bounds of defined functions 0 to i - 1.
       std::vector<std::size_t> _code_bound_prefix;
    };

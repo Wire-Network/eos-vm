@@ -216,32 +216,46 @@ VALIDATION_TEST_CASE("A result that no path delivers does not count toward the s
       const char*            description;
       std::optional<uint8_t> result;
       std::vector<uint8_t>   body;
+      /// Operands that count: none, or the i32 condition of an if or br_if.
+      uint32_t               maximum_stack;
    };
-   // None delivers its result: each traps or branches back to a loop, and pushes nothing at all or one i32 condition.
+   const std::vector<uint8_t> condition = wmb::i32_const(0);
+   // None delivers its result: each traps or branches back to a loop, or ends with a nested result no path delivers.
    const std::vector<shape> trapping = {
-      { "a function whose body traps", i64, { O::unreachable, O::end } },
-      { "a block whose body traps", std::nullopt, { O::block, i64, O::unreachable, O::end, O::drop, O::end } },
-      { "a loop whose body traps", std::nullopt, { O::loop, i64, O::unreachable, O::end, O::drop, O::end } },
+      { "a function whose body traps", i64, { O::unreachable, O::end }, 0 },
+      { "a block whose body traps", std::nullopt, { O::block, i64, O::unreachable, O::end, O::drop, O::end }, 0 },
+      { "a loop whose body traps", std::nullopt, { O::loop, i64, O::unreachable, O::end, O::drop, O::end }, 0 },
       { "an if whose arms trap", std::nullopt,
-        wmb::concat({ wmb::i32_const(0), { O::if_, i64, O::unreachable, O::else_, O::unreachable, O::end, O::drop,
-                                           O::end } }) },
+        wmb::concat({ condition, { O::if_, i64, O::unreachable, O::else_, O::unreachable, O::end, O::drop, O::end } }),
+        1 },
       { "a block whose only branch is unreachable", std::nullopt,
-        wmb::concat({ { O::block, i64, O::unreachable }, wmb::i64_const(0), { O::br, 0, O::end, O::drop, O::end } }) },
+        wmb::concat({ { O::block, i64, O::unreachable }, wmb::i64_const(0), { O::br, 0, O::end, O::drop, O::end } }),
+        0 },
       { "a loop whose only branch goes back to the loop", std::nullopt,
-        wmb::concat(
-              { { O::loop, i64 }, wmb::i32_const(0), { O::br_if, 0, O::unreachable, O::end, O::drop, O::end } }) },
+        wmb::concat({ { O::loop, i64 }, condition, { O::br_if, 0, O::unreachable, O::end, O::drop, O::end } }), 1 },
+      { "a block that ends with a block whose body traps", std::nullopt,
+        { O::block, i64, O::block, i64, O::unreachable, O::end, O::end, O::drop, O::end }, 0 },
+      { "a block that ends with a loop whose body traps", std::nullopt,
+        { O::block, i64, O::loop, i64, O::unreachable, O::end, O::end, O::drop, O::end }, 0 },
+      { "a block that ends with an if whose arms trap", std::nullopt,
+        wmb::concat({ { O::block, i64 }, condition,
+                      { O::if_, i64, O::unreachable, O::else_, O::unreachable, O::end, O::end, O::drop, O::end } }),
+        1 },
+      { "an if whose first arm ends with a block whose body traps, and whose second arm traps", std::nullopt,
+        wmb::concat({ condition, { O::if_, i64, O::block, i64, O::unreachable, O::end, O::else_, O::unreachable,
+                                   O::end, O::drop, O::end } }),
+        1 },
+      { "three blocks that each end with the next, the innermost trapping", std::nullopt,
+        { O::block, i64, O::block, i64, O::block, i64, O::unreachable, O::end, O::end, O::end, O::drop, O::end }, 0 },
+      { "a block whose branch carries a nested result no path delivers", std::nullopt,
+        { O::block, i64, O::block, i64, O::unreachable, O::end, O::br, 0, O::end, O::drop, O::end }, 0 },
    };
    for (const shape& s : trapping) {
       INFO(s.description);
       std::vector<uint8_t> wasm = make_module(s.body, s.result);
       CHECK(validates<TestType, four_bytes>(wasm));
       backend<std::nullptr_t, TestType> bkend(wasm, nullptr);
-      CHECK(bkend.get_module().maximum_stack <= 1);
-   }
-   {
-      std::vector<uint8_t> wasm = make_module({ O::unreachable, O::end }, i64);
-      backend<std::nullptr_t, TestType> bkend(wasm, nullptr);
-      CHECK(bkend.get_module().maximum_stack == 0);
+      CHECK(bkend.get_module().maximum_stack == s.maximum_stack);
    }
 
    // A result some path delivers counts, whether it falls through or a branch carries it.
@@ -255,6 +269,16 @@ VALIDATION_TEST_CASE("A result that no path delivers does not count toward the s
       { "a block a conditional branch leaves",
         wmb::concat(
               { { O::block, i64 }, wmb::i64_const(0), wmb::i32_const(1), { O::br_if, 0, O::unreachable, O::end } }) },
+      { "a block that ends with a block that falls through",
+        wmb::concat({ { O::block, i64, O::block, i64 }, wmb::i64_const(0), { O::end, O::end } }) },
+      { "a block that ends with a loop that falls through",
+        wmb::concat({ { O::block, i64, O::loop, i64 }, wmb::i64_const(0), { O::end, O::end } }) },
+      { "a block that ends with an if whose second arm falls through",
+        wmb::concat({ { O::block, i64 }, wmb::i32_const(0), { O::if_, i64, O::unreachable, O::else_ },
+                      wmb::i64_const(0), { O::end, O::end } }) },
+      { "three blocks that each end with the next, the innermost falling through",
+        wmb::concat(
+              { { O::block, i64, O::block, i64, O::block, i64 }, wmb::i64_const(0), { O::end, O::end, O::end } }) },
       { "a block a branch from a nested block leaves",
         wmb::concat({ { O::block, i64, O::block, types::pseudo }, wmb::i64_const(0), { O::br, 1, O::end, O::unreachable,
                                                                                         O::end } }) },

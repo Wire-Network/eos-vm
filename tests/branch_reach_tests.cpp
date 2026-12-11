@@ -214,6 +214,23 @@ std::vector<uint8_t> make_dense_module() {
                           { dense_call_indirect_export, 9 } } });
 }
 
+/// Nops in the body of the long-body module: 7.5 MiB, whose AArch64 code bound exceeds the 1 GiB a module's code
+/// allocator holds, although the nops emit no code.
+constexpr uint32_t long_body_nops = 7864320;
+/// Export of the long-body module, and the value it returns.
+constexpr const char* long_body_export = "long_body";
+constexpr int32_t     long_body_result = 7;
+
+/// Builds a module whose only function is `long_body_nops` nops and then returns `long_body_result`.
+std::vector<uint8_t> make_long_body_module() {
+   using O = opcodes;
+   return wmb::build({ .types     = { { {}, types::i32 } },
+                       .functions = { { 0, {},
+                                        wmb::concat({ std::vector<uint8_t>(long_body_nops, O::nop),
+                                                      wmb::i32_const(long_body_result), { O::end } }) } },
+                       .exports   = { { long_body_export, 0 } } });
+}
+
 } // namespace
 
 BACKEND_TEST_CASE("Conditional branches over more than 1 MiB of code run", "[branch_reach]") {
@@ -266,4 +283,13 @@ BACKEND_TEST_CASE("The densest code per WASM byte stays within the code bound an
       INFO(name);
       CHECK_THROWS_AS(bkend("env", name), wasm_interpreter_exception);
    }
+}
+
+// The AArch64 JIT reserves code as it emits it, not up to the code bound, so a function whose bound exceeds the code
+// allocator compiles.
+BACKEND_TEST_CASE("A function whose code bound exceeds the code allocator compiles and runs", "[branch_reach]") {
+   backend<std::nullptr_t, TestType>       bkend(make_long_body_module(), get_wasm_allocator());
+   const std::optional<operand_stack_elem> result = bkend.call_with_return("env", long_body_export);
+   REQUIRE(result);
+   CHECK(result->to_i32() == long_body_result);
 }
