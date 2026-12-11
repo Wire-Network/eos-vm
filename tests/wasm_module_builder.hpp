@@ -33,12 +33,24 @@ namespace wasm_module_builder {
       std::vector<uint8_t>                      code;
    };
 
+   /// A global: its value type, whether it is mutable, and its initializer, one constant instruction without `end`.
+   struct global {
+      uint8_t              type;
+      bool                 is_mutable;
+      std::vector<uint8_t> init;
+   };
+
    /// A module: functions are indexed imports first; `table` holds function indices from table index 0.
    struct module_spec {
       std::vector<signature>                        types;
       std::vector<import_function>                  imports;
       std::vector<function>                         functions;
       std::vector<uint32_t>                         table;
+      /// Initial table size when it differs from `table.size()`, such as a table without elements.
+      std::optional<uint32_t>                       table_size;
+      /// Initial pages of linear memory, when the module has one.
+      std::optional<uint32_t>                       memory_pages;
+      std::vector<global>                           globals;
       std::vector<std::pair<std::string, uint32_t>> exports;
    };
 
@@ -111,12 +123,38 @@ namespace wasm_module_builder {
       return result;
    }
 
+   /// `f32.const` with the raw bits `bits`.
+   inline std::vector<uint8_t> f32_const(uint32_t bits) {
+      std::vector<uint8_t> result = { sysio::vm::opcodes::f32_const };
+      for (uint32_t i = 0; i < sizeof(bits); ++i)
+         result.push_back(static_cast<uint8_t>(bits >> (8 * i)));
+      return result;
+   }
+
+   /// `f64.const` with the raw bits `bits`.
+   inline std::vector<uint8_t> f64_const(uint64_t bits) {
+      std::vector<uint8_t> result = { sysio::vm::opcodes::f64_const };
+      for (uint32_t i = 0; i < sizeof(bits); ++i)
+         result.push_back(static_cast<uint8_t>(bits >> (8 * i)));
+      return result;
+   }
+
+   /// A load or store: `opcode`, its alignment exponent and its static offset.
+   inline std::vector<uint8_t> memory_op(uint8_t opcode, uint32_t alignment, uint32_t offset) {
+      std::vector<uint8_t> result = { opcode };
+      append_varuint32(result, alignment);
+      append_varuint32(result, offset);
+      return result;
+   }
+
    /// Encodes `spec` as a binary module.
    inline std::vector<uint8_t> build(const module_spec& spec) {
       constexpr uint8_t type_section_id      = 1;
       constexpr uint8_t import_section_id    = 2;
       constexpr uint8_t function_section_id  = 3;
       constexpr uint8_t table_section_id     = 4;
+      constexpr uint8_t memory_section_id    = 5;
+      constexpr uint8_t global_section_id    = 6;
       constexpr uint8_t export_section_id    = 7;
       constexpr uint8_t element_section_id   = 9;
       constexpr uint8_t code_section_id      = 10;
@@ -167,10 +205,28 @@ namespace wasm_module_builder {
          append_varuint32(functions, fn.type);
       append_section(wasm, function_section_id, functions);
 
-      if (!spec.table.empty()) {
+      if (!spec.table.empty() || spec.table_size) {
          std::vector<uint8_t> table = { 0x01, sysio::vm::types::anyfunc, limits_without_max };
-         append_varuint32(table, spec.table.size());
+         append_varuint32(table, spec.table_size.value_or(spec.table.size()));
          append_section(wasm, table_section_id, table);
+      }
+
+      if (spec.memory_pages) {
+         std::vector<uint8_t> memory = { 0x01, limits_without_max };
+         append_varuint32(memory, *spec.memory_pages);
+         append_section(wasm, memory_section_id, memory);
+      }
+
+      if (!spec.globals.empty()) {
+         std::vector<uint8_t> globals;
+         append_varuint32(globals, spec.globals.size());
+         for (const global& g : spec.globals) {
+            globals.push_back(g.type);
+            globals.push_back(g.is_mutable ? 1 : 0);
+            globals.insert(globals.end(), g.init.begin(), g.init.end());
+            globals.push_back(sysio::vm::opcodes::end);
+         }
+         append_section(wasm, global_section_id, globals);
       }
 
       if (!spec.exports.empty()) {

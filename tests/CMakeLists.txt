@@ -185,6 +185,12 @@ add_executable(unit_tests main.cpp
    backend_tests.cpp
    unreachable_call_tests.cpp
    native_frame_tests.cpp
+   call_timeout_tests.cpp
+   branch_reach_tests.cpp
+   fp_control_tests.cpp
+   call_indirect_type_tests.cpp
+   unreachable_stack_tests.cpp
+   runtime_parity_tests.cpp
    vector_tests.cpp)
 setup_vm_target(unit_tests)
 target_link_libraries(unit_tests sys-vm Catch2::Catch2)
@@ -216,9 +222,34 @@ target_link_libraries(fortified_exit_tests sys-vm Catch2::Catch2)
 target_compile_definitions(fortified_exit_tests PUBLIC -DCATCH_CONFIG_NO_POSIX_SIGNALS)
 target_compile_options(fortified_exit_tests PRIVATE -O2 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2)
 
-# UNIT_TESTS: Discover
-# Timing tests check their limit only after the work returns; the CTest timeout stops one whose work regresses.
+# Timing tests check their limit only after the work returns; the CTest timeout stops one whose work regresses. The
+# exit tests take it too, so a run that stops making progress fails instead of stalling the suite.
 set(UNIT_TESTS_TIMING_TIMEOUT_SECONDS 60)
-catch_discover_tests(unit_tests TEST_SPEC "~[timing]")
-catch_discover_tests(unit_tests TEST_SPEC "[timing]" PROPERTIES TIMEOUT ${UNIT_TESTS_TIMING_TIMEOUT_SECONDS})
-catch_discover_tests(fortified_exit_tests)
+
+# The same tests with the VM signal handler leaving the alternate signal stack through sigreturn, and with sigaltstack()
+# refusing requests smaller than Apple's MINSIGSTKSZ, as on Apple.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+   add_executable(signal_landing_exit_tests main.cpp alternate_stack_exit_tests.cpp apple_sigaltstack_rule.cpp)
+   setup_vm_target(signal_landing_exit_tests)
+   target_link_libraries(signal_landing_exit_tests sys-vm Catch2::Catch2)
+   target_compile_definitions(signal_landing_exit_tests PUBLIC -DCATCH_CONFIG_NO_POSIX_SIGNALS
+                              -DSYS_VM_SIGNAL_RETURN_LANDING=1)
+   target_compile_options(signal_landing_exit_tests PRIVATE -O2 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2)
+   catch_discover_tests(signal_landing_exit_tests PROPERTIES TIMEOUT ${UNIT_TESTS_TIMING_TIMEOUT_SECONDS})
+endif()
+
+# The popcnt tests with the x86_64 JIT's fallback for CPUs without the instruction.
+add_executable(popcnt_fallback_tests main.cpp runtime_parity_tests.cpp)
+setup_vm_target(popcnt_fallback_tests)
+target_link_libraries(popcnt_fallback_tests sys-vm Catch2::Catch2)
+target_compile_definitions(popcnt_fallback_tests PUBLIC -DCATCH_CONFIG_NO_POSIX_SIGNALS -DSYS_VM_TEST_POPCNT_FALLBACK)
+catch_discover_tests(popcnt_fallback_tests TEST_SPEC "[popcnt]")
+
+# UNIT_TESTS: Discover
+# Tests tagged [large_memory] commit gigabytes of memory, so CTest runs them one at a time.
+catch_discover_tests(unit_tests TEST_SPEC "~[timing]~[large_memory]")
+catch_discover_tests(unit_tests TEST_SPEC "[timing]~[large_memory]"
+                     PROPERTIES TIMEOUT ${UNIT_TESTS_TIMING_TIMEOUT_SECONDS})
+catch_discover_tests(unit_tests TEST_SPEC "[large_memory]"
+                     PROPERTIES RUN_SERIAL TRUE TIMEOUT ${UNIT_TESTS_TIMING_TIMEOUT_SECONDS})
+catch_discover_tests(fortified_exit_tests PROPERTIES TIMEOUT ${UNIT_TESTS_TIMING_TIMEOUT_SECONDS})

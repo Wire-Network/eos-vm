@@ -68,30 +68,39 @@ namespace sysio { namespace vm {
     * Every unsupported opcode fails during parsing instead of silently falling back or producing
     * incomplete native code.
     *
-    * This backend is enabled only for Apple AArch64 builds, which are developer-only. The
-    * relocation fixups below intentionally fail closed when generated code outgrows AArch64's
-    * immediate branch ranges: B/BL reach +/-128 MiB, while B.cond and CBZ/CBNZ reach +/-1 MiB.
-    * x86_64's rel32 branches do not have the same practical module-size limit, so any future
-    * consensus use of this backend must either preserve this documented acceptance difference or
-    * add long-branch lowering.
+    * This backend is enabled only for Apple AArch64 builds. A branch keeps its short form (B/BL reach +/-128 MiB,
+    * B.cond and CBZ/CBNZ +/-1 MiB) unless its target can lie out of reach, judged from the function's code bound for
+    * a label and from the code bounds of the functions in between for a call. Then a conditional branch inverts over
+    * an unconditional one, and an unconditional branch or call becomes a PC-relative ADR/MOVZ/MOVK/ADD and BR/BLR,
+    * which reaches the whole code segment.
     */
    template <typename Context>
    class aarch64_machine_code_writer {
     public:
-      enum class branch_kind { b, b_cond, cbz, cbnz };
+      /// A branch site to patch. `long_jump` and `long_call` are ADR/MOVZ/MOVK/ADD/BR(L) sequences; `table_offset`
+      /// is a 32-bit br_table entry holding its case's offset from the table.
+      enum class branch_kind { b, b_cond, cbz, cbnz, bl, long_jump, long_call, table_offset };
       enum class call_arg_layout { parameter_order, host_stack_order };
 
       struct branch_t {
          void*       address = nullptr;
          branch_kind kind    = branch_kind::b;
-         // For CBZ/CBNZ this is the tested register; for B.cond this is the condition code.
+         // For CBZ/CBNZ this is the tested register; for B.cond the condition code; for a table offset the entry index.
          uint32_t reg = 0;
       };
       using label_t = void*;
 
       /// Creates a new Apple Silicon AArch64 writer for one WASM code section.
       explicit aarch64_machine_code_writer(growable_allocator& alloc, std::size_t source_bytes, module& mod)
-          : _allocator(alloc), _module(mod), _source_bytes(source_bytes), _code_segment_base(_allocator.start_code()) {}
+          : _allocator(alloc), _module(mod), _source_bytes(source_bytes), _code_segment_base(_allocator.start_code()) {
+         // Functions are emitted in order and back to back, so the code bounds of the functions between a call and a
+         // later callee bound the distance between them.
+         _code_bound_prefix.reserve(_module.code.size() + 1);
+         _code_bound_prefix.push_back(0);
+         for (uint32_t i = 0; i < _module.code.size(); ++i) {
+            _code_bound_prefix.push_back(_code_bound_prefix.back() + function_code_bound(_module.code[i].size));
+         }
+      }
 
       /// Finalizes the JIT code segment when parsing leaves the writer scope.
       ~aarch64_machine_code_writer() {
@@ -124,12 +133,12 @@ namespace sysio { namespace vm {
       /// Emits a conditional branch to the else/end path when the i32 condition is false.
       branch_t emit_if() {
          pop_x(scratch0);
-         return emit_cbz_placeholder(scratch0);
+         return emit_compare_branch_placeholder(true, scratch0, false);
       }
 
       /// Emits an else delimiter and returns a branch that skips the else body.
       branch_t emit_else(branch_t if_loc) {
-         auto result = emit_b_placeholder();
+         auto result = emit_jump_placeholder(false);
          fix_branch(if_loc, _code);
          return result;
       }
@@ -138,7 +147,7 @@ namespace sysio { namespace vm {
       branch_t emit_br(uint32_t depth_change, bool is_loop_target = false) {
          emit_timeout_check();
          drop_branch_values(depth_change);
-         return emit_b_placeholder();
+         return emit_jump_placeholder(is_loop_target);
       }
 
       /// Emits a conditional structured branch.
@@ -146,12 +155,12 @@ namespace sysio { namespace vm {
          emit_timeout_check();
          pop_x(scratch0);
          if (depth_change == 0u || depth_change == 0x80000001u) {
-            return emit_cbnz_placeholder(scratch0);
+            return emit_compare_branch_placeholder(false, scratch0, is_loop_target);
          }
 
          auto skip = emit_cbz_placeholder(scratch0);
          drop_branch_values(depth_change);
-         auto result = emit_b_placeholder();
+         auto result = emit_jump_placeholder(is_loop_target);
          fix_branch(skip, _code);
          return result;
       }
@@ -160,24 +169,22 @@ namespace sysio { namespace vm {
       struct br_table_parser {
          /// Emits one br_table case branch.
          branch_t emit_case(uint32_t depth_change, bool is_loop_target) {
-            (void)is_loop_target;
             SYS_VM_ASSERT(_case_index < _table_entries.size(), wasm_parse_exception,
                           "AArch64 JIT br_table case index out of range");
             _writer->fix_branch(_table_entries[_case_index], _writer->_code);
             _writer->drop_branch_values(depth_change);
-            auto result = _writer->emit_b_placeholder();
+            auto result = _writer->emit_jump_placeholder(is_loop_target);
             ++_case_index;
             return result;
          }
 
          /// Emits the br_table default branch.
          branch_t emit_default(uint32_t depth_change, bool is_loop_target) {
-            (void)is_loop_target;
             if (_default_branch.address) {
                _writer->fix_branch(_default_branch, _writer->_code);
             }
             _writer->drop_branch_values(depth_change);
-            return _writer->emit_b_placeholder();
+            return _writer->emit_jump_placeholder(is_loop_target);
          }
 
          aarch64_machine_code_writer* _writer = nullptr;
@@ -186,7 +193,8 @@ namespace sysio { namespace vm {
          uint32_t                     _case_index = 0;
       };
 
-      /// Emits a br_table selector pop and returns the case parser.
+      /// Emits a br_table selector pop and returns the case parser. The table holds a B per case, or the offset of
+      /// each case from the table when the cases can lie beyond B reach.
       br_table_parser emit_br_table(uint32_t table_size) {
          emit_timeout_check();
          pop_x(scratch0);
@@ -197,18 +205,26 @@ namespace sysio { namespace vm {
 
          emit_mov_w_imm(table_size, scratch1);
          emit_cmp_w_reg(scratch0, scratch1);
-         result._default_branch = emit_b_cond_placeholder(condition_hs);
+         result._default_branch = emit_conditional_placeholder(condition_hs, false);
 
-         void* table_address = emit_adr_placeholder(scratch1);
-         emit_zero_extend_w(scratch0);
-         emit_add_reg(scratch0, scratch0, scratch0);
-         emit_add_reg(scratch0, scratch0, scratch0);
-         emit_add_reg(scratch1, scratch1, scratch0);
+         const bool offset_table = may_exceed(unconditional_branch_reach_bytes, false);
+         void*      table_address = emit_adr_placeholder(scratch1);
+         if (offset_table) {
+            emit_ldrsw_uxtw_scaled(scratch2, scratch1, scratch0);
+            emit_add_reg(scratch1, scratch1, scratch2);
+         } else {
+            emit_zero_extend_w(scratch0);
+            emit_add_reg(scratch0, scratch0, scratch0);
+            emit_add_reg(scratch0, scratch0, scratch0);
+            emit_add_reg(scratch1, scratch1, scratch0);
+         }
          emit_br_reg(scratch1);
 
          fix_adr(table_address, _code);
          result._table_entries.reserve(table_size);
-         for (uint32_t i = 0; i < table_size; ++i) { result._table_entries.push_back(emit_b_placeholder()); }
+         for (uint32_t i = 0; i < table_size; ++i) {
+            result._table_entries.push_back(offset_table ? emit_table_offset_placeholder(i) : emit_b_placeholder());
+         }
          return result;
       }
 
@@ -226,7 +242,7 @@ namespace sysio { namespace vm {
          const uint32_t cleanup_bytes = stage_call_args(ft.param_types.size());
          emit_mov_sp_to_reg(args_reg);
          emit_mov_x_reg(incoming_linear_memory_reg, linear_memory_reg);
-         register_call(emit_bl_placeholder(), funcnum);
+         emit_internal_call(funcnum);
          if (cleanup_bytes) {
             emit_add_sp_bytes(cleanup_bytes);
          }
@@ -901,15 +917,14 @@ namespace sysio { namespace vm {
          SYS_VM_ASSERT(frame_bytes <= max_frame_bytes, wasm_parse_exception, "AArch64 JIT function frame is too large");
          record_param_count(_param_count);
 
-         const auto function_source_bytes = funcnum < _module.code.size() ? _module.code[funcnum].size : _source_bytes;
-         const auto local_zeroing_bytes =
-               std::min<std::size_t>(_local_slot_count, 2 * max_unrolled_slot_count) * local_zeroing_code_bytes;
-         const auto function_bytes =
-               std::max(initial_function_code_bytes, (function_source_bytes * function_code_size_ratio) +
-                                                           local_zeroing_bytes + function_code_margin_bytes);
-         _code_start = _allocator.alloc<unsigned char>(function_bytes);
+         const std::size_t function_source_bytes =
+               funcnum < _module.code.size() ? _module.code[funcnum].size : _source_bytes;
+         _function_index   = funcnum;
+         _code_bound_bytes = function_code_bound(function_source_bytes);
+         // The reservation grows with the code emitted; the bound only decides branch forms and the final check.
+         _code_start = _allocator.alloc<unsigned char>(initial_function_code_bytes);
          _code       = _code_start;
-         _code_end   = _code_start + function_bytes;
+         _code_end   = _code_start + initial_function_code_bytes;
 
          emit_u32(0xa9bf7bfdu); // stp x29, x30, [sp, #-16]!
          emit_u32(0x910003fdu); // mov x29, sp
@@ -926,6 +941,7 @@ namespace sysio { namespace vm {
          store_local(_linear_memory_slot, linear_memory_reg);
          emit_zero_locals();
          emit_copy_args_to_locals();
+         emit_entry_timeout_check();
       }
 
       /// Emits an AArch64 function epilogue and return sequence.
@@ -939,8 +955,11 @@ namespace sysio { namespace vm {
          emit_u32(0xd65f03c0u); // ret
       }
 
-      /// Returns the unused tail of the function's code reservation and records the function's native offset.
+      /// Returns the unused tail of the function's code reservation and records the function's native offset. Code past
+      /// the function's bound could leave a branch or call judged in reach out of it, so it fails the module.
       void finalize(function_body& body) {
+         SYS_VM_ASSERT(emitted_code_bytes() <= _code_bound_bytes, wasm_parse_exception,
+                       "AArch64 JIT function code exceeds its bound");
          _allocator.reclaim(_code, _code_end - _code);
          body.jit_code_offset =
                static_cast<unsigned char*>(_code_start) - static_cast<unsigned char*>(_code_segment_base);
@@ -974,8 +993,8 @@ namespace sysio { namespace vm {
       static constexpr uint64_t    max_frame_bytes                    = std::numeric_limits<uint32_t>::max();
       /// Also the stack probe interval: below the 4 KiB minimum page size, so a probe cannot skip a guard page.
       static constexpr uint32_t    max_aligned_sp_adjustment_bytes    = 4080;
-      /// x16 and x17 (AAPCS64 IP0/IP1) hold values only within one emitted sequence: a register SP adjustment or a
-      /// slot loop. Nothing else the writer emits uses them.
+      /// x16 and x17 (AAPCS64 IP0/IP1) hold values only within one emitted sequence: an SP adjustment, a slot loop or
+      /// a long branch. Nothing else the writer emits uses them.
       static constexpr uint32_t    sequence_reg0                      = 16;
       static constexpr uint32_t    sequence_reg1                      = 17;
       /// SP adjustments up to this many bytes use imm12 chunks; larger ones go through `sequence_reg0`, so one
@@ -997,11 +1016,22 @@ namespace sysio { namespace vm {
       static constexpr uint32_t    condition_lt                       = 11;
       static constexpr uint32_t    condition_gt                       = 12;
       static constexpr uint32_t    condition_le                       = 13;
+      /// Flips a condition code (other than AL/NV) to its inverse.
+      static constexpr uint32_t    condition_inverse_bit              = 1;
+      /// Code reservation a function starts with, and the least it grows by when its code outgrows it.
       static constexpr std::size_t initial_function_code_bytes        = 4096;
       static constexpr std::size_t function_code_growth_bytes         = 4096;
       static constexpr std::size_t function_code_margin_bytes         = 1024;
-      static constexpr std::size_t function_code_size_ratio           = 128;
+      static constexpr std::size_t function_code_size_ratio           = 144;
       static constexpr std::size_t local_zeroing_code_bytes           = 32;
+      /// Farthest target, either way, of B.cond and CBZ/CBNZ (signed imm19 words) and of B and BL (signed imm26 words).
+      static constexpr std::size_t conditional_branch_reach_bytes     = (std::size_t{ 1 } << 20) - 4;
+      static constexpr std::size_t unconditional_branch_reach_bytes   = (std::size_t{ 1 } << 27) - 4;
+      /// Instruction offsets within a long branch: ADR, MOVZ and MOVK of the 32-bit offset from the ADR, ADD, BR(L).
+      static constexpr std::size_t long_branch_movz_offset            = 4;
+      static constexpr std::size_t long_branch_movk_offset            = 8;
+      /// Bytes of one br_table offset-table entry.
+      static constexpr std::size_t table_offset_entry_bytes           = sizeof(int32_t);
       static_assert(local_slot_bytes == sizeof(native_value), "AArch64 JIT expects native_value-sized frame slots");
       static_assert(max_aligned_sp_adjustment_bytes <= 4095, "AArch64 SP adjustment chunk must fit imm12");
       static_assert((max_aligned_sp_adjustment_bytes % 16) == 0, "AArch64 SP adjustment chunk must keep SP aligned");
@@ -1016,6 +1046,34 @@ namespace sysio { namespace vm {
       static constexpr T align_to_16(T size) {
          return (size + T{ 15 }) & ~T{ 15 };
       }
+
+      /// Upper bound on the native code of a function with `source_bytes` of WASM body, by which branch and call forms
+      /// are chosen; the code reservation grows with the code instead. Past eight arguments a call stages them, and
+      /// probes the stack for them, in loops of fixed size, so a call's code is bounded whatever its parameter count.
+      /// With more than eight parameters, every immediate in its longest form and helper addresses below 2^48, a call
+      /// emits at most 72 instructions, including the push of its result, for an import (2 bytes of WASM: 144 bytes
+      /// each); 69 for a call past BL reach (2 bytes: 138); 65 for a call in reach (2 bytes: 130); and 79 for
+      /// call_indirect (3 bytes: 105). No other instruction emits more than 40 bytes per byte of WASM. The margin
+      /// covers the prologue and epilogue; finalize rejects a function past its bound.
+      static std::size_t function_code_bound(std::size_t source_bytes) {
+         constexpr std::size_t max_local_zeroing_bytes = 2 * max_unrolled_slot_count * local_zeroing_code_bytes;
+         const std::size_t scaled_bytes = source_bytes * function_code_size_ratio;
+         return std::max(initial_function_code_bytes,
+                         scaled_bytes + max_local_zeroing_bytes + function_code_margin_bytes);
+      }
+
+      /// True when a branch emitted here to a label of this function can need more than `reach` bytes: a loop label
+      /// lies between the function start and here, any other label between here and the function's code bound.
+      bool may_exceed(std::size_t reach, bool backward) const {
+         if (backward) {
+            return static_cast<std::size_t>(_code - _code_start) > reach;
+         }
+         const std::size_t emitted = emitted_code_bytes();
+         return emitted >= _code_bound_bytes || _code_bound_bytes - emitted > reach;
+      }
+
+      /// Bytes of the current function's code emitted so far.
+      std::size_t emitted_code_bytes() const { return static_cast<std::size_t>(_code - _code_start); }
 
       /// Records a parameter count of a compiled function or call target for the native stack budget.
       void record_param_count(std::size_t param_count) {
@@ -1526,7 +1584,7 @@ namespace sysio { namespace vm {
 
       /// Raises the generated-call depth trap without returning through generated code.
       [[noreturn]] static void on_call_depth_exceeded() {
-         vm::throw_<wasm_interpreter_exception>("call depth exceeded");
+         vm::throw_<wasm_interpreter_exception>(stack_overflow_message);
       }
 
       /// Raises a timeout through the VM signal frame when the current timed_run has expired. Reads the timeout state
@@ -1930,11 +1988,95 @@ namespace sysio { namespace vm {
          return result;
       }
 
-      /// Emits a placeholder BL instruction and returns its address for later relocation.
-      void* emit_bl_placeholder() {
+      /// Emits a placeholder BL instruction.
+      branch_t emit_bl_placeholder() {
          void* branch = _code;
          emit_u32(0x94000000u);
-         return branch;
+         return { branch, branch_kind::bl, 0 };
+      }
+
+      /// Emits a placeholder long branch, or a long call when `link`: ADR x16 to itself, MOVZ and MOVK of the 32-bit
+      /// offset from there to the target into w17, ADD x16, x16, w17, SXTW, then BR or BLR x16. Position-independent,
+      /// and it reaches the whole code segment.
+      branch_t emit_long_branch_placeholder(bool link) {
+         constexpr uint32_t adr_x16_here     = 0x10000000u | sequence_reg0;
+         constexpr uint32_t movz_w17         = 0x52800000u | sequence_reg1;
+         constexpr uint32_t movk_w17_lsl_16  = 0x72a00000u | sequence_reg1;
+         constexpr uint32_t add_x16_w17_sxtw =
+               0x8b20c000u | (sequence_reg1 << 16) | (sequence_reg0 << 5) | sequence_reg0;
+         void*              branch           = _code;
+         emit_u32(adr_x16_here);
+         emit_u32(movz_w17);
+         emit_u32(movk_w17_lsl_16);
+         emit_u32(add_x16_w17_sxtw);
+         if (link) {
+            emit_blr(sequence_reg0);
+         } else {
+            emit_br_reg(sequence_reg0);
+         }
+         return { branch, link ? branch_kind::long_call : branch_kind::long_jump, 0 };
+      }
+
+      /// Emits an unconditional branch placeholder that reaches any label of this function from here.
+      branch_t emit_jump_placeholder(bool backward) {
+         return may_exceed(unconditional_branch_reach_bytes, backward) ? emit_long_branch_placeholder(false)
+                                                                       : emit_b_placeholder();
+      }
+
+      /// Emits a placeholder that branches to any label of this function when `reg` is zero, or nonzero when
+      /// `if_zero` is false: CBZ/CBNZ, or the opposite test skipping over an unconditional branch.
+      branch_t emit_compare_branch_placeholder(bool if_zero, uint32_t reg, bool backward) {
+         if (!may_exceed(conditional_branch_reach_bytes, backward)) {
+            return if_zero ? emit_cbz_placeholder(reg) : emit_cbnz_placeholder(reg);
+         }
+         const branch_t skip = if_zero ? emit_cbnz_placeholder(reg) : emit_cbz_placeholder(reg);
+         const branch_t jump = emit_jump_placeholder(backward);
+         fix_branch(skip, _code);
+         return jump;
+      }
+
+      /// Emits a placeholder that branches to any label of this function on `condition`: B.cond, or the inverse
+      /// condition skipping over an unconditional branch.
+      branch_t emit_conditional_placeholder(uint32_t condition, bool backward) {
+         if (!may_exceed(conditional_branch_reach_bytes, backward)) {
+            return emit_b_cond_placeholder(condition);
+         }
+         const branch_t skip = emit_b_cond_placeholder(condition ^ condition_inverse_bit);
+         const branch_t jump = emit_jump_placeholder(backward);
+         fix_branch(skip, _code);
+         return jump;
+      }
+
+      /// Emits a placeholder br_table entry for the offset of case `index` from the table.
+      branch_t emit_table_offset_placeholder(uint32_t index) {
+         void* entry = _code;
+         emit_u32(0);
+         return { entry, branch_kind::table_offset, index };
+      }
+
+      /// Emits LDRSW dst, [base, w<index>, UXTW #2]: entry `index` of a table of 32-bit offsets, sign-extended.
+      void emit_ldrsw_uxtw_scaled(uint32_t dst, uint32_t base, uint32_t index) {
+         emit_u32(0xb8a05800u | (index << 16) | (base << 5) | dst);
+      }
+
+      /// Emits a direct call of internal function `funcnum`: BL when the callee is within BL reach, else a long call.
+      void emit_internal_call(uint32_t funcnum) {
+         ensure_function_slots(funcnum);
+         const unsigned char* const callee = static_cast<const unsigned char*>(_function_starts[funcnum]);
+         const bool                 far =
+               callee ? static_cast<std::size_t>(_code - callee) > unconditional_branch_reach_bytes
+                      : forward_call_bound(funcnum) > unconditional_branch_reach_bytes;
+         register_call(far ? emit_long_branch_placeholder(true) : emit_bl_placeholder(), funcnum);
+      }
+
+      /// Upper bound on the distance from here to the start of internal function `funcnum`, emitted after this one.
+      std::size_t forward_call_bound(uint32_t funcnum) const {
+         const std::size_t emitted = emitted_code_bytes();
+         if (emitted >= _code_bound_bytes) {
+            return std::numeric_limits<std::size_t>::max();
+         }
+         const uint32_t callee = funcnum - _module.get_imported_functions_size();
+         return (_code_bound_bytes - emitted) + (_code_bound_prefix[callee] - _code_bound_prefix[_function_index + 1]);
       }
 
       /// Emits an indirect branch-and-link through an X register.
@@ -1963,6 +2105,10 @@ namespace sysio { namespace vm {
          emit_call_helper(&on_timeout);
          fix_branch(not_timed_out, _code);
       }
+
+      /// Emits the function-entry timeout poll, so calls without branches stop at the deadline too. The context is
+      /// still in x0 at the end of the prologue.
+      void emit_entry_timeout_check() { emit_context_timeout_check(scratch0); }
 
       /// Emits a placeholder unconditional B instruction.
       branch_t emit_b_placeholder() {
@@ -2030,10 +2176,7 @@ namespace sysio { namespace vm {
          std::memcpy(branch, &instruction, sizeof(instruction));
       }
 
-      /// Resolves an AArch64 CBZ/CBNZ relocation.
-      ///
-      /// CBZ/CBNZ use a 19-bit immediate scaled by 4, so large structured bodies may exceed the
-      /// +/-1 MiB reach that x86_64 conditional branches do not hit in practice.
+      /// Resolves an AArch64 CBZ/CBNZ relocation. Emission uses CBZ/CBNZ only for targets within reach.
       static void fix_cb(branch_t branch, void* target) {
          const auto* branch_addr = static_cast<const unsigned char*>(branch.address);
          const auto* target_addr = static_cast<const unsigned char*>(target);
@@ -2047,10 +2190,7 @@ namespace sysio { namespace vm {
          std::memcpy(branch.address, &instruction, sizeof(instruction));
       }
 
-      /// Resolves an AArch64 B.cond relocation.
-      ///
-      /// B.cond has the same +/-1 MiB reach as CBZ/CBNZ. The current writer fails closed instead
-      /// of synthesizing an inverted short branch plus long unconditional branch.
+      /// Resolves an AArch64 B.cond relocation. Emission uses B.cond only for targets within reach.
       static void fix_b_cond(branch_t branch, void* target) {
          const auto* branch_addr = static_cast<const unsigned char*>(branch.address);
          const auto* target_addr = static_cast<const unsigned char*>(target);
@@ -2093,23 +2233,62 @@ namespace sysio { namespace vm {
          std::memcpy(branch, &instruction, sizeof(instruction));
       }
 
-      /// Resolves a structured branch relocation.
+      /// Writes the 16-bit immediate of a MOVZ/MOVK instruction.
+      static void patch_move_wide_immediate(unsigned char* instruction, uint32_t imm16) {
+         constexpr uint32_t imm16_shift = 5;
+         constexpr uint32_t imm16_mask  = 0xffffu << imm16_shift;
+         uint32_t           existing    = 0;
+         std::memcpy(&existing, instruction, sizeof(existing));
+         const uint32_t patched = (existing & ~imm16_mask) | ((imm16 & 0xffffu) << imm16_shift);
+         std::memcpy(instruction, &patched, sizeof(patched));
+      }
+
+      /// True when a byte offset fits the signed 32-bit offset of a long branch or offset-table entry.
+      static bool fits_int32(std::ptrdiff_t offset) {
+         return offset >= std::numeric_limits<int32_t>::min() && offset <= std::numeric_limits<int32_t>::max();
+      }
+
+      /// Resolves a long branch or call: the offset from its ADR to the target goes into its MOVZ and MOVK.
+      static void fix_long_branch(void* branch, void* target) {
+         unsigned char* const branch_addr = static_cast<unsigned char*>(branch);
+         const std::ptrdiff_t relative    = static_cast<const unsigned char*>(target) - branch_addr;
+         SYS_VM_ASSERT(fits_int32(relative), wasm_parse_exception, "AArch64 JIT long branch target is out of range");
+         const uint32_t offset = static_cast<uint32_t>(relative);
+         patch_move_wide_immediate(branch_addr + long_branch_movz_offset, offset);
+         patch_move_wide_immediate(branch_addr + long_branch_movk_offset, offset >> 16);
+      }
+
+      /// Resolves a br_table offset-table entry: the offset of its case from the start of the table.
+      static void fix_table_offset(branch_t entry, void* target) {
+         const unsigned char* const table = static_cast<const unsigned char*>(entry.address) -
+                                            (std::size_t{ entry.reg } * table_offset_entry_bytes);
+         const std::ptrdiff_t relative = static_cast<const unsigned char*>(target) - table;
+         SYS_VM_ASSERT(fits_int32(relative), wasm_parse_exception, "AArch64 JIT br_table target is out of range");
+         const int32_t offset = static_cast<int32_t>(relative);
+         std::memcpy(entry.address, &offset, sizeof(offset));
+      }
+
+      /// Resolves a branch or call relocation.
       static void fix_structured_branch(branch_t branch, void* target) {
          switch (branch.kind) {
             case branch_kind::b: fix_b(branch.address, target); break;
             case branch_kind::b_cond: fix_b_cond(branch, target); break;
             case branch_kind::cbz:
             case branch_kind::cbnz: fix_cb(branch, target); break;
+            case branch_kind::bl: fix_bl(branch.address, target); break;
+            case branch_kind::long_jump:
+            case branch_kind::long_call: fix_long_branch(branch.address, target); break;
+            case branch_kind::table_offset: fix_table_offset(branch, target); break;
          }
       }
 
       /// Registers or resolves a direct internal function call relocation.
-      void register_call(void* branch, uint32_t funcnum) {
+      void register_call(branch_t call, uint32_t funcnum) {
          ensure_function_slots(funcnum);
          if (_function_starts[funcnum]) {
-            fix_bl(branch, _function_starts[funcnum]);
+            fix_branch(call, _function_starts[funcnum]);
          } else {
-            _pending_calls[funcnum].push_back(branch);
+            _pending_calls[funcnum].push_back(call);
          }
       }
 
@@ -2117,7 +2296,7 @@ namespace sysio { namespace vm {
       void start_function(void* func_start, uint32_t funcnum) {
          ensure_function_slots(funcnum);
          _function_starts[funcnum] = func_start;
-         for (void* branch : _pending_calls[funcnum]) { fix_bl(branch, func_start); }
+         for (const branch_t& call : _pending_calls[funcnum]) { fix_branch(call, func_start); }
          _pending_calls[funcnum].clear();
       }
 
@@ -2360,8 +2539,14 @@ namespace sysio { namespace vm {
       uint32_t                        _context_slot       = 0;
       uint32_t                        _linear_memory_slot = 0;
       uint32_t                        _preserved_x19_slot = 0;
-      std::vector<void*>              _function_starts;
-      std::vector<std::vector<void*>> _pending_calls;
+      std::vector<void*>                 _function_starts;
+      std::vector<std::vector<branch_t>> _pending_calls;
+      /// Index among the defined functions of the function being emitted.
+      uint32_t _function_index = 0;
+      /// Code bound of the current function, in bytes from its start; no label of the function lies beyond it.
+      std::size_t _code_bound_bytes = 0;
+      /// Entry i is the sum of the code bounds of defined functions 0 to i - 1.
+      std::vector<std::size_t> _code_bound_prefix;
    };
 
    /// Maps the normal JIT backend name to the AArch64 writer on arm64 builds.

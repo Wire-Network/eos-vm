@@ -1,6 +1,7 @@
 #include <sysio/vm/backend.hpp>
 
 #include "utils.hpp"
+#include "wasm_module_builder.hpp"
 #include <catch2/catch.hpp>
 
 #include <algorithm>
@@ -16,96 +17,28 @@ using namespace sysio::vm;
 
 namespace {
 
-/// Leading bytes of every module: the magic number and version 1.
-const std::vector<uint8_t> module_header = { 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 };
+namespace wmb = wasm_module_builder;
+using wmb::append_varuint32;
+using wmb::concat;
+using wmb::repeat;
+using wmb::signature;
 
-/// Section identifiers used by the test modules.
-constexpr uint8_t type_section_id     = 1;
-constexpr uint8_t function_section_id = 3;
-constexpr uint8_t table_section_id    = 4;
-constexpr uint8_t code_section_id     = 10;
-
-/// Leading byte of a function type.
-constexpr uint8_t func_type_form = 0x60;
-/// Limits flag of a table without a maximum size.
-constexpr uint8_t limits_without_maximum = 0x00;
 /// Initial size of the table declared for call_indirect.
 constexpr uint8_t table_initial_size = 1;
 /// Reserved table index byte that ends call_indirect.
 constexpr uint8_t call_indirect_reserved = 0x00;
 
-/// A function type: parameter types and an optional result type.
-struct signature {
-   std::vector<uint8_t>   params;
-   std::optional<uint8_t> result;
-};
-
-/// Appends `value` to `out` as unsigned LEB128.
-void append_varuint32(std::vector<uint8_t>& out, uint32_t value) {
-   constexpr uint32_t payload_bits = 7;
-   constexpr uint8_t  payload_mask = 0x7f;
-   constexpr uint8_t  continuation = 0x80;
-   do {
-      uint8_t byte = value & payload_mask;
-      value >>= payload_bits;
-      if (value != 0)
-         byte |= continuation;
-      out.push_back(byte);
-   } while (value != 0);
-}
-
-/// Appends a section with identifier `id` holding `contents` to `out`.
-void append_section(std::vector<uint8_t>& out, uint8_t id, const std::vector<uint8_t>& contents) {
-   out.push_back(id);
-   append_varuint32(out, contents.size());
-   out.insert(out.end(), contents.begin(), contents.end());
-}
-
 /// Builds a module whose function `i` has type `signatures[function_types[i]]` and instructions `bodies[i]`, with no
 /// locals. With `with_table`, the module also declares a funcref table for call_indirect.
 std::vector<uint8_t> make_module(const std::vector<signature>& signatures, const std::vector<uint32_t>& function_types,
                                  const std::vector<std::vector<uint8_t>>& bodies, bool with_table) {
-   std::vector<uint8_t> wasm = module_header;
-
-   std::vector<uint8_t> type_section;
-   append_varuint32(type_section, signatures.size());
-   for (const signature& sig : signatures) {
-      type_section.push_back(func_type_form);
-      append_varuint32(type_section, sig.params.size());
-      type_section.insert(type_section.end(), sig.params.begin(), sig.params.end());
-      append_varuint32(type_section, sig.result ? 1 : 0);
-      if (sig.result)
-         type_section.push_back(*sig.result);
-   }
-   append_section(wasm, type_section_id, type_section);
-
-   std::vector<uint8_t> function_section;
-   append_varuint32(function_section, function_types.size());
-   for (uint32_t type_index : function_types)
-      append_varuint32(function_section, type_index);
-   append_section(wasm, function_section_id, function_section);
-
-   if (with_table) {
-      std::vector<uint8_t> table_section;
-      append_varuint32(table_section, 1);
-      table_section.push_back(types::anyfunc);
-      table_section.push_back(limits_without_maximum);
-      append_varuint32(table_section, table_initial_size);
-      append_section(wasm, table_section_id, table_section);
-   }
-
-   std::vector<uint8_t> code_section;
-   append_varuint32(code_section, bodies.size());
-   for (const std::vector<uint8_t>& instructions : bodies) {
-      std::vector<uint8_t> body;
-      append_varuint32(body, 0); // no local entries
-      body.insert(body.end(), instructions.begin(), instructions.end());
-      append_varuint32(code_section, body.size());
-      code_section.insert(code_section.end(), body.begin(), body.end());
-   }
-   append_section(wasm, code_section_id, code_section);
-
-   return wasm;
+   wmb::module_spec spec;
+   spec.types = signatures;
+   for (std::size_t i = 0; i < bodies.size(); ++i)
+      spec.functions.push_back({ function_types[i], {}, bodies[i] });
+   if (with_table)
+      spec.table_size = table_initial_size;
+   return wmb::build(spec);
 }
 
 /// Parses `wasm` with backend `Impl`; true when the module is accepted, false when parsing rejects it.
@@ -164,23 +97,6 @@ struct parity_case {
    bool                 valid;
    bool                 with_table = true;
 };
-
-/// Concatenates instruction sequences.
-std::vector<uint8_t> concat(std::initializer_list<std::vector<uint8_t>> parts) {
-   std::vector<uint8_t> result;
-   for (const std::vector<uint8_t>& part : parts)
-      result.insert(result.end(), part.begin(), part.end());
-   return result;
-}
-
-/// `count` copies of `instruction`.
-std::vector<uint8_t> repeat(const std::vector<uint8_t>& instruction, uint32_t count) {
-   std::vector<uint8_t> result;
-   result.reserve(instruction.size() * count);
-   for (uint32_t i = 0; i < count; ++i)
-      result.insert(result.end(), instruction.begin(), instruction.end());
-   return result;
-}
 
 const std::vector<uint8_t> i32_zero = { opcodes::i32_const, 0x00 };
 const std::vector<uint8_t> i64_zero = { opcodes::i64_const, 0x00 };
@@ -350,11 +266,6 @@ constexpr int64_t dirty_local_value = 0x55;
 /// Export names of the wide-call module.
 constexpr const char* indirect_export = "indirect";
 constexpr const char* zeroed_export   = "zeroed";
-/// Section identifiers used only by the wide-call module.
-constexpr uint8_t export_section_id  = 7;
-constexpr uint8_t element_section_id = 9;
-/// Export kind of a function.
-constexpr uint8_t export_kind_function = 0x00;
 
 /// Argument `i` of every wide call: distinct values that use the upper 32 bits.
 uint64_t wide_call_argument(uint32_t i) { return UINT64_C(0x100000000) + i * UINT64_C(0x10001); }
@@ -370,30 +281,6 @@ std::vector<uint32_t> wide_call_picks(uint32_t param_count) {
 /// Name of the export that reads parameter `wide_call_picks(...)[i]` through a direct call.
 std::string direct_export_name(uint32_t i) { return "direct" + std::to_string(i); }
 
-/// Appends `value` to `out` as signed LEB128.
-void append_varint64(std::vector<uint8_t>& out, int64_t value) {
-   constexpr uint8_t payload_mask = 0x7f;
-   constexpr uint8_t continuation = 0x80;
-   constexpr uint8_t sign_bit     = 0x40;
-   bool              more         = true;
-   while (more) {
-      uint8_t byte = value & payload_mask;
-      value >>= 7;
-      more = !((value == 0 && (byte & sign_bit) == 0) || (value == -1 && (byte & sign_bit) != 0));
-      if (more)
-         byte |= continuation;
-      out.push_back(byte);
-   }
-}
-
-/// Appends an export of function `function_index` named `name`.
-void append_export(std::vector<uint8_t>& out, const std::string& name, uint32_t function_index) {
-   append_varuint32(out, name.size());
-   out.insert(out.end(), name.begin(), name.end());
-   out.push_back(export_kind_function);
-   append_varuint32(out, function_index);
-}
-
 /// Builds a module around one function type with `param_count` i64 parameters and an i64 result:
 /// - functions 0..K-1 (K = picks.size()) return parameter picks[j], and sit in the table at index j;
 /// - function K declares `wide_call_local_count` i64 locals, returns the sum of its first, middle and last local,
@@ -408,153 +295,51 @@ std::vector<uint8_t> make_wide_call_module(uint32_t param_count, const std::vect
    const uint32_t     pick_count    = picks.size();
    const uint32_t     zero_function = pick_count;
 
-   std::vector<uint8_t> wasm = module_header;
-
-   std::vector<uint8_t> type_section;
-   append_varuint32(type_section, 3);
-   type_section.push_back(func_type_form);
-   append_varuint32(type_section, param_count);
-   type_section.insert(type_section.end(), param_count, types::i64);
-   append_varuint32(type_section, 1);
-   type_section.push_back(types::i64);
-   type_section.insert(type_section.end(), { func_type_form, 0x00, 0x01, types::i64 });
-   type_section.insert(type_section.end(), { func_type_form, 0x01, types::i32, 0x01, types::i64 });
-   append_section(wasm, type_section_id, type_section);
-
-   std::vector<uint32_t> function_types(pick_count + 1, wide_type);
-   function_types.insert(function_types.end(), pick_count, run_type);
-   function_types.push_back(indirect_type);
-   function_types.push_back(run_type);
-   std::vector<uint8_t> function_section;
-   append_varuint32(function_section, function_types.size());
-   for (uint32_t type_index : function_types)
-      append_varuint32(function_section, type_index);
-   append_section(wasm, function_section_id, function_section);
-
-   std::vector<uint8_t> table_section;
-   append_varuint32(table_section, 1);
-   table_section.push_back(types::anyfunc);
-   table_section.push_back(limits_without_maximum);
-   append_varuint32(table_section, pick_count);
-   append_section(wasm, table_section_id, table_section);
-
-   std::vector<uint8_t> export_section;
-   append_varuint32(export_section, pick_count + 2);
-   for (uint32_t j = 0; j < pick_count; ++j)
-      append_export(export_section, direct_export_name(j), pick_count + 1 + j);
-   append_export(export_section, indirect_export, 2 * pick_count + 1);
-   append_export(export_section, zeroed_export, 2 * pick_count + 2);
-   append_section(wasm, export_section_id, export_section);
-
-   std::vector<uint8_t> element_section;
-   append_varuint32(element_section, 1);
-   append_varuint32(element_section, 0); // table 0
-   element_section.insert(element_section.end(), { opcodes::i32_const, 0x00, opcodes::end });
-   append_varuint32(element_section, pick_count);
-   for (uint32_t j = 0; j < pick_count; ++j)
-      append_varuint32(element_section, j);
-   append_section(wasm, element_section_id, element_section);
+   wmb::module_spec spec;
+   spec.types = { { std::vector<uint8_t>(param_count, types::i64), types::i64 },
+                  { {}, types::i64 },
+                  { { types::i32 }, types::i64 } };
 
    std::vector<uint8_t> push_arguments;
    for (uint32_t i = 0; i < param_count; ++i) {
-      push_arguments.push_back(opcodes::i64_const);
-      append_varint64(push_arguments, static_cast<int64_t>(wide_call_argument(i)));
+      const std::vector<uint8_t> argument = wmb::i64_const(static_cast<int64_t>(wide_call_argument(i)));
+      push_arguments.insert(push_arguments.end(), argument.begin(), argument.end());
    }
 
-   std::vector<std::vector<uint8_t>> bodies; // each starts with its local declarations
-   for (uint32_t pick : picks) {
-      std::vector<uint8_t> body = { 0x00, opcodes::get_local };
-      append_varuint32(body, pick);
-      body.push_back(opcodes::end);
-      bodies.push_back(body);
-   }
+   for (uint32_t pick : picks)
+      spec.functions.push_back(
+            { wide_type, {}, concat({ wmb::op_index(opcodes::get_local, pick), { opcodes::end } }) });
    const uint32_t checked_locals[] = { param_count, param_count + wide_call_local_count / 2,
                                        param_count + wide_call_local_count - 1 };
-   std::vector<uint8_t> zero_body = { 0x01 };
-   append_varuint32(zero_body, wide_call_local_count);
-   zero_body.push_back(types::i64);
+   std::vector<uint8_t> zero_body;
    for (uint32_t i = 0; i < std::size(checked_locals); ++i) {
-      zero_body.push_back(opcodes::get_local);
-      append_varuint32(zero_body, checked_locals[i]);
+      zero_body = concat({ zero_body, wmb::op_index(opcodes::get_local, checked_locals[i]) });
       if (i > 0)
          zero_body.push_back(opcodes::i64_add);
    }
-   for (uint32_t local : checked_locals) {
-      zero_body.push_back(opcodes::i64_const);
-      append_varint64(zero_body, dirty_local_value);
-      zero_body.push_back(opcodes::set_local);
-      append_varuint32(zero_body, local);
-   }
+   for (uint32_t local : checked_locals)
+      zero_body = concat({ zero_body, wmb::i64_const(dirty_local_value), wmb::op_index(opcodes::set_local, local) });
    zero_body.push_back(opcodes::end);
-   bodies.push_back(zero_body);
+   spec.functions.push_back({ wide_type, { { wide_call_local_count, types::i64 } }, zero_body });
+   for (uint32_t j = 0; j < pick_count; ++j)
+      spec.functions.push_back(
+            { run_type, {}, concat({ push_arguments, wmb::op_index(opcodes::call, j), { opcodes::end } }) });
+   spec.functions.push_back({ indirect_type, {},
+                              concat({ push_arguments,
+                                       { opcodes::get_local, 0x00, opcodes::call_indirect,
+                                         static_cast<uint8_t>(wide_type), call_indirect_reserved, opcodes::end } }) });
+   spec.functions.push_back({ run_type, {},
+                              concat({ push_arguments, wmb::op_index(opcodes::call, zero_function), { opcodes::drop },
+                                       push_arguments, wmb::op_index(opcodes::call, zero_function),
+                                       { opcodes::end } }) });
+
    for (uint32_t j = 0; j < pick_count; ++j) {
-      std::vector<uint8_t> body = concat({ { 0x00 }, push_arguments, { opcodes::call } });
-      append_varuint32(body, j);
-      body.push_back(opcodes::end);
-      bodies.push_back(body);
+      spec.table.push_back(j);
+      spec.exports.push_back({ direct_export_name(j), pick_count + 1 + j });
    }
-   bodies.push_back(concat({ { 0x00 }, push_arguments,
-                             { opcodes::get_local, 0x00, opcodes::call_indirect, static_cast<uint8_t>(wide_type),
-                               call_indirect_reserved, opcodes::end } }));
-   std::vector<uint8_t> zeroed_body = concat({ { 0x00 }, push_arguments, { opcodes::call } });
-   append_varuint32(zeroed_body, zero_function);
-   zeroed_body.push_back(opcodes::drop);
-   zeroed_body.insert(zeroed_body.end(), push_arguments.begin(), push_arguments.end());
-   zeroed_body.push_back(opcodes::call);
-   append_varuint32(zeroed_body, zero_function);
-   zeroed_body.push_back(opcodes::end);
-   bodies.push_back(zeroed_body);
-
-   std::vector<uint8_t> code_section;
-   append_varuint32(code_section, bodies.size());
-   for (const std::vector<uint8_t>& body : bodies) {
-      append_varuint32(code_section, body.size());
-      code_section.insert(code_section.end(), body.begin(), body.end());
-   }
-   append_section(wasm, code_section_id, code_section);
-   return wasm;
-}
-
-/// Builds a module whose function `i` has type `signatures[function_types[i]]` and body `bodies[i]`, each body
-/// starting with its own local declarations, and which exports function `index` as `name` for every export.
-std::vector<uint8_t> make_exported_module(const std::vector<signature>& signatures,
-                                          const std::vector<uint32_t>& function_types,
-                                          const std::vector<std::vector<uint8_t>>& bodies,
-                                          const std::vector<std::pair<std::string, uint32_t>>& exports) {
-   std::vector<uint8_t> wasm = module_header;
-
-   std::vector<uint8_t> type_section;
-   append_varuint32(type_section, signatures.size());
-   for (const signature& sig : signatures) {
-      type_section.push_back(func_type_form);
-      append_varuint32(type_section, sig.params.size());
-      type_section.insert(type_section.end(), sig.params.begin(), sig.params.end());
-      append_varuint32(type_section, sig.result ? 1 : 0);
-      if (sig.result)
-         type_section.push_back(*sig.result);
-   }
-   append_section(wasm, type_section_id, type_section);
-
-   std::vector<uint8_t> function_section;
-   append_varuint32(function_section, function_types.size());
-   for (uint32_t type_index : function_types)
-      append_varuint32(function_section, type_index);
-   append_section(wasm, function_section_id, function_section);
-
-   std::vector<uint8_t> export_section;
-   append_varuint32(export_section, exports.size());
-   for (const auto& [name, index] : exports)
-      append_export(export_section, name, index);
-   append_section(wasm, export_section_id, export_section);
-
-   std::vector<uint8_t> code_section;
-   append_varuint32(code_section, bodies.size());
-   for (const std::vector<uint8_t>& body : bodies) {
-      append_varuint32(code_section, body.size());
-      code_section.insert(code_section.end(), body.begin(), body.end());
-   }
-   append_section(wasm, code_section_id, code_section);
-   return wasm;
+   spec.exports.push_back({ indirect_export, 2 * pick_count + 1 });
+   spec.exports.push_back({ zeroed_export, 2 * pick_count + 2 });
+   return wmb::build(spec);
 }
 
 /// Operand depths below a branch: a few slots, more than one AArch64 SP immediate (4080 bytes of 16-byte slots),
@@ -573,11 +358,7 @@ constexpr const char* br_table_keep_export  = "br_table_keep";
 constexpr const char* return_keep_export    = "return_keep";
 
 /// `count` copies of `i64.const value`.
-std::vector<uint8_t> push_i64(int64_t value, uint32_t count) {
-   std::vector<uint8_t> one = { opcodes::i64_const };
-   append_varint64(one, value);
-   return repeat(one, count);
-}
+std::vector<uint8_t> push_i64(int64_t value, uint32_t count) { return repeat(wmb::i64_const(value), count); }
 
 /// Builds a module of () -> i64 functions that branch out of `depth` extra i64 operands:
 /// - br_keep: block (result i64) [depth operands] 42 br 0 end
@@ -594,27 +375,29 @@ std::vector<uint8_t> make_deep_branch_module(uint32_t depth) {
    const std::vector<uint8_t> operands = push_i64(1, depth);
    const std::vector<uint8_t> result   = push_i64(deep_branch_result, 1);
    const std::vector<uint8_t> fallback = push_i64(deep_branch_fallthrough_result, 1);
-   const std::vector<uint8_t> no_locals = { 0x00 };
-   const std::vector<uint8_t> one_i64_local = { 0x01, 0x01, types::i64 };
+   const std::vector<std::pair<uint32_t, uint8_t>> one_i64_local = { { 1, types::i64 } };
 
-   auto br_if_body = [&](uint8_t condition) {
-      return concat({ one_i64_local, { O::block, result_block }, operands, result,
-                      { O::i32_const, condition, O::br_if, 0x00, O::set_local, 0x00 }, repeat({ O::drop }, depth),
-                      { O::get_local, 0x00, O::drop }, fallback, { O::end, O::end } });
+   auto br_if_function = [&](uint8_t condition) -> wmb::function {
+      return { run_type, one_i64_local,
+               concat({ { O::block, result_block }, operands, result,
+                        { O::i32_const, condition, O::br_if, 0x00, O::set_local, 0x00 }, repeat({ O::drop }, depth),
+                        { O::get_local, 0x00, O::drop }, fallback, { O::end, O::end } }) };
    };
-   const std::vector<std::vector<uint8_t>> bodies = {
-      concat({ no_locals, { O::block, result_block }, operands, result, { O::br, 0x00, O::end, O::end } }),
-      concat({ no_locals, { O::block, empty_block }, operands, { O::br, 0x00, O::end }, fallback, { O::end } }),
-      br_if_body(1),
-      br_if_body(0),
-      concat({ no_locals, { O::block, result_block }, operands, result,
-               { O::i32_const, 0x01, O::br_table, 0x02, 0x00, 0x00, 0x00, O::end, O::end } }),
-      concat({ no_locals, operands, result, { O::return_, O::end } }),
+   wmb::module_spec spec;
+   spec.types     = { { {}, types::i64 } };
+   spec.functions = {
+      { run_type, {}, concat({ { O::block, result_block }, operands, result, { O::br, 0x00, O::end, O::end } }) },
+      { run_type, {}, concat({ { O::block, empty_block }, operands, { O::br, 0x00, O::end }, fallback, { O::end } }) },
+      br_if_function(1),
+      br_if_function(0),
+      { run_type, {},
+        concat({ { O::block, result_block }, operands, result,
+                 { O::i32_const, 0x01, O::br_table, 0x02, 0x00, 0x00, 0x00, O::end, O::end } }) },
+      { run_type, {}, concat({ operands, result, { O::return_, O::end } }) },
    };
-   return make_exported_module({ { {}, types::i64 } }, std::vector<uint32_t>(bodies.size(), run_type), bodies,
-                               { { br_keep_export, 0 }, { br_drop_export, 1 }, { br_if_taken_export, 2 },
-                                 { br_if_skipped_export, 3 }, { br_table_keep_export, 4 },
-                                 { return_keep_export, 5 } });
+   spec.exports = { { br_keep_export, 0 },      { br_drop_export, 1 },       { br_if_taken_export, 2 },
+                    { br_if_skipped_export, 3 }, { br_table_keep_export, 4 }, { return_keep_export, 5 } };
+   return wmb::build(spec);
 }
 
 /// Operands, cases and depth of the module that branches out of a deep stack in unreachable code: before the fix,
@@ -652,15 +435,13 @@ constexpr const char* spread_export = "first";
 std::vector<uint8_t> make_spread_call_module() {
    using O = opcodes;
    const std::vector<uint8_t> nops = std::vector<uint8_t>(spread_body_bytes, O::nop);
-   std::vector<std::vector<uint8_t>> bodies;
-   std::vector<uint8_t> first = concat({ { 0x00 }, nops, { O::call } });
-   append_varuint32(first, spread_function_count - 1);
-   first.push_back(O::end);
-   bodies.push_back(first);
+   wmb::module_spec           spec;
+   spec.types = { { {}, types::i64 } };
+   spec.functions.push_back({ 0, {}, concat({ nops, wmb::op_index(O::call, spread_function_count - 1), { O::end } }) });
    for (uint32_t i = 1; i < spread_function_count; ++i)
-      bodies.push_back(concat({ { 0x00 }, nops, push_i64(spread_result, 1), { O::end } }));
-   return make_exported_module({ { {}, types::i64 } }, std::vector<uint32_t>(spread_function_count, 0), bodies,
-                               { { spread_export, 0 } });
+      spec.functions.push_back({ 0, {}, concat({ nops, push_i64(spread_result, 1), { O::end } }) });
+   spec.exports = { { spread_export, 0 } };
+   return wmb::build(spec);
 }
 
 } // namespace

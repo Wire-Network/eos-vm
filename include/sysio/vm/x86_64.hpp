@@ -7,6 +7,7 @@
 #include <sysio/vm/types.hpp>
 #include <sysio/vm/utils.hpp>
 
+#include <bit>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -50,7 +51,8 @@ namespace sysio { namespace vm {
 
          // emit host functions
          const uint32_t num_imported = mod.get_imported_functions_size();
-         const std::size_t host_functions_size = (40 + 10 * Context::async_backtrace()) * num_imported;
+         const std::size_t host_functions_size =
+               (host_call_thunk_bytes + host_call_backtrace_bytes * Context::async_backtrace()) * num_imported;
          _code_start = _allocator.alloc<unsigned char>(host_functions_size);
          _code_end = _code_start + host_functions_size;
          // code already set
@@ -100,6 +102,9 @@ namespace sysio { namespace vm {
 
       static constexpr std::size_t max_prologue_size = 21;
       static constexpr std::size_t max_epilogue_size = 10;
+      /// Bytes of the thunk emit_host_call emits for an import, and the bytes it adds to keep an async backtrace.
+      static constexpr std::size_t host_call_thunk_bytes     = 46;
+      static constexpr std::size_t host_call_backtrace_bytes = 10;
       void emit_prologue(const func_type& /*ft*/, const guarded_vector<local_entry>& locals, uint32_t funcnum) {
          _ft = &_mod.types[_mod.functions[funcnum]];
          // FIXME: This is not a tight upper bound
@@ -326,14 +331,15 @@ namespace sysio { namespace vm {
       }
 
       void emit_call_indirect(const func_type& ft, uint32_t functypeidx) {
-         auto icount = variable_size_instr(43, 51);
+         auto icount = variable_size_instr(42, 50);
          emit_check_call_depth();
          auto& table = _mod.tables[0].table;
          functypeidx = _mod.type_aliases[functypeidx];
          // pop %rax
          emit_bytes(0x58);
-         // cmp $size, %rax
-         emit_bytes(0x48, 0x3d);
+         // The index is an i32: compare its 32 bits only. The 32-bit imul below clears the upper half of %rax.
+         // cmp $size, %eax
+         emit_bytes(0x3d);
          emit_operand32(table.size());
          // jae ERROR
          emit_bytes(0x0f, 0x83);
@@ -445,7 +451,7 @@ namespace sysio { namespace vm {
       }
 
       void emit_get_global(uint32_t globalidx) {
-         auto icount = variable_size_instr(24, 42); // emit_setup_backtrace can be 0 or 9, and emit_restore_backtrace 0 or 9, the total of the rest 24
+         auto icount = variable_size_instr(24, 44); // backtrace 0 or 9 twice, zero extension 0 or 2, the rest 24
          auto& gl = _mod.globals[globalidx];
          emit_setup_backtrace();
          // pushq %rdi -- save %rdi content onto stack
@@ -470,6 +476,9 @@ namespace sysio { namespace vm {
          // pop %rdi
          emit_bytes(0x5f);
          emit_restore_backtrace();
+         if (gl.type.content_type == types::i32 || gl.type.content_type == types::f32) {
+            emit_zero_extend_result32();
+         }
          // push %rax -- return result
          emit_bytes(0x50);
       }
@@ -644,7 +653,7 @@ namespace sysio { namespace vm {
       }
 
       void emit_current_memory() {
-         auto icount = variable_size_instr(17, 35);
+         auto icount = variable_size_instr(19, 37);
          emit_setup_backtrace();
          // pushq %rdi
          emit_bytes(0x57);
@@ -660,11 +669,12 @@ namespace sysio { namespace vm {
          // pop %rdi
          emit_bytes(0x5f);
          emit_restore_backtrace();
+         emit_zero_extend_result32();
          // push %rax
          emit_bytes(0x50);
       }
       void emit_grow_memory() {
-         auto icount = variable_size_instr(21, 39);
+         auto icount = variable_size_instr(23, 41);
          // popq %rax
          emit_bytes(0x58);
          emit_setup_backtrace();
@@ -684,6 +694,7 @@ namespace sysio { namespace vm {
          // pop %rdi
          emit_bytes(0x5f);
          emit_restore_backtrace();
+         emit_zero_extend_result32();
          // push %rax
          emit_bytes(0x50);
       }
@@ -1072,6 +1083,27 @@ namespace sysio { namespace vm {
          return result;
       }
 
+      bool has_popcnt_impl() {
+         unsigned a, b, c, d;
+         return __get_cpuid(1, &a, &b, &c, &d) && (c & bit_POPCNT);
+      }
+
+      /// True when the CPU has the popcnt instruction; otherwise popcnt calls popcount32 or popcount64. Tests define
+      /// SYS_VM_TEST_POPCNT_FALLBACK to take that path on any CPU.
+      bool has_popcnt() {
+#ifdef SYS_VM_TEST_POPCNT_FALLBACK
+         return false;
+#else
+         static bool result = has_popcnt_impl();
+         return result;
+#endif
+      }
+
+      /// Bytes emit_softfloat_unop emits for a call to a unary helper with a 4-byte argument and result.
+      static constexpr std::size_t unop_call_size_32 = Context::async_backtrace() ? 54 : 36;
+      /// Bytes emit_softfloat_unop emits for a call to a unary helper with an 8-byte argument and result.
+      static constexpr std::size_t unop_call_size_64 = Context::async_backtrace() ? 56 : 38;
+
       void emit_i32_clz() {
          auto icount = fixed_size_instr(has_tzcnt()?6:18);
          if(!has_tzcnt()) {
@@ -1123,7 +1155,10 @@ namespace sysio { namespace vm {
       }
 
       void emit_i32_popcnt() {
-         auto icount = fixed_size_instr(6);
+         auto icount = fixed_size_instr(has_popcnt() ? 6 : unop_call_size_32);
+         if (!has_popcnt()) {
+            return emit_softfloat_unop(&popcount32);
+         }
          // popq %rax
          emit_bytes(0x58);
          // popcntl %eax, %eax
@@ -1272,7 +1307,10 @@ namespace sysio { namespace vm {
       }
 
       void emit_i64_popcnt() {
-         auto icount = fixed_size_instr(7);
+         auto icount = fixed_size_instr(has_popcnt() ? 7 : unop_call_size_64);
+         if (!has_popcnt()) {
+            return emit_softfloat_unop(&popcount64);
+         }
          // popq %rax
          emit_bytes(0x58);
          // popcntq %rax, %rax
@@ -2250,11 +2288,12 @@ namespace sysio { namespace vm {
          // pop RAX
          emit_bytes(0x58);
          if (offset & 0x80000000) {
-            // mov $offset, %ecx
-            emit_bytes(0xb9);
+            // The value to store is in %rcx, so the offset goes through %rdx.
+            // mov $offset, %edx
+            emit_bytes(0xba);
             emit_operand32(offset);
-            // add %rcx, %rax
-            emit_bytes(0x48, 0x01, 0xc8);
+            // add %rdx, %rax
+            emit_bytes(0x48, 0x01, 0xd0);
          } else if (offset != 0) {
             // add offset, %rax
             emit_bytes(0x48, 0x05);
@@ -2297,6 +2336,7 @@ namespace sysio { namespace vm {
          emit_bytes(0x52);
       }
 
+      /// Calls `softfloatfun`, any unary helper, on the value on top of the stack and replaces it with the result.
       template<typename T, typename U>
       void emit_softfloat_unop(T(*softfloatfun)(U)) {
          auto extra = emit_setup_backtrace();
@@ -2621,6 +2661,13 @@ namespace sysio { namespace vm {
          emit_bytes(0x48, 0x8b, 0x24, 0x24);
       }
 
+      /// Clears the upper half of %rax after a helper that returns 32 bits, which the calling convention leaves
+      /// unspecified; operand stack slots of i32 and f32 values keep it zero.
+      void emit_zero_extend_result32() {
+         // mov %eax, %eax
+         emit_bytes(0x89, 0xc0);
+      }
+
       void emit_host_call(uint32_t funcnum) {
          uint32_t extra = 0;
          if constexpr (Context::async_backtrace()) {
@@ -2630,6 +2677,10 @@ namespace sysio { namespace vm {
             emit_bytes(0x48, 0x89, 0x27);
             extra = 8;
          }
+         // The call depth left to the host function's frame, for a call it makes back into the module.
+         // mov %ebx, remaining_call_depth_offset(%rdi)
+         emit_bytes(0x89, 0x9f);
+         emit_operand32(static_cast<uint32_t>(Context::remaining_call_depth_offset()));
          // mov $funcnum, %edx
          emit_bytes(0xba);
          emit_operand32(funcnum);
@@ -2705,6 +2756,11 @@ namespace sysio { namespace vm {
          return result;
       }
 
+      /// i32.popcnt for CPUs without the popcnt instruction.
+      static uint32_t popcount32(uint32_t value) { return static_cast<uint32_t>(std::popcount(value)); }
+      /// i64.popcnt for CPUs without the popcnt instruction.
+      static uint64_t popcount64(uint64_t value) { return static_cast<uint64_t>(std::popcount(value)); }
+
       static int32_t current_memory(Context* context /*rdi*/) {
          return context->current_linear_memory();
       }
@@ -2743,7 +2799,7 @@ namespace sysio { namespace vm {
       static void on_fp_error() { vm::throw_<wasm_interpreter_exception>( "floating point error" ); }
       static void on_call_indirect_error() { vm::throw_<wasm_interpreter_exception>( "call_indirect out of range" ); }
       static void on_type_error() { vm::throw_<wasm_interpreter_exception>( "call_indirect incorrect function type" ); }
-      static void on_stack_overflow() { vm::throw_<wasm_interpreter_exception>( "stack overflow" ); }
+      static void on_stack_overflow() { vm::throw_<wasm_interpreter_exception>( stack_overflow_message ); }
    };
    
 }}

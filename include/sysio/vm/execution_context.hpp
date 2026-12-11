@@ -214,11 +214,13 @@ namespace sysio { namespace vm {
                wasm_interpreter_exception, "unexpected argument type");
       }
 
+      /// Raises the trap for a fault in generated code. SIGFPE comes from an integer division, which the
+      /// interpreter reports as wasm_interpreter_exception.
       static void handle_signal(int sig) {
          switch (sig) {
+            case SIGFPE: throw wasm_interpreter_exception{ "integer divide by zero or overflow" };
             case SIGSEGV:
             case SIGBUS:
-            case SIGFPE:
             case SIGILL: break;
             default:
                /* TODO fix this */
@@ -258,6 +260,25 @@ namespace sysio { namespace vm {
       void* volatile _bottom_frame = nullptr;
       void* volatile _top_frame    = nullptr;
    };
+
+   /// Native stack, in bytes, that x86_64 generated code entered with `arg_count` arguments uses across `call_levels`
+   /// nested calls: per level, a frame pointer, a return address and `maximum_stack` slots, plus the entry arguments
+   /// and scratch slots.
+   /// @throws wasm_bad_alloc when the size overflows.
+   inline std::size_t x86_64_native_stack_bytes(uint64_t maximum_stack, std::size_t call_levels,
+                                                std::size_t arg_count) {
+      constexpr std::size_t frame_slots   = 2; // frame pointer and return address
+      constexpr std::size_t scratch_slots = 4;
+      std::size_t level_slots = 0;
+      std::size_t slots       = 0;
+      std::size_t bytes       = 0;
+      const bool  overflow    = __builtin_add_overflow(maximum_stack, frame_slots, &level_slots) ||
+                            __builtin_mul_overflow(level_slots, call_levels, &slots) ||
+                            __builtin_add_overflow(slots, arg_count + scratch_slots, &slots) ||
+                            __builtin_mul_overflow(slots, sizeof(native_value), &bytes);
+      SYS_VM_ASSERT(!overflow, wasm_bad_alloc, "x86_64 JIT native stack size overflows");
+      return bytes;
+   }
 
    template <typename Host, bool EnableBacktrace = false>
    class jit_execution_context
@@ -351,12 +372,14 @@ namespace sysio { namespace vm {
          auto saved_host                 = _host;
          auto saved_os_size              = get_operand_stack().size();
          auto saved_remaining_call_depth = _remaining_call_depth;
+         const bool saved_executing      = _executing;
 #if SYS_VM_HAS_AARCH64_JIT_BACKEND
          const std::atomic<bool>* const saved_timeout_flag = _timeout_flag;
 #endif
          auto g                          = scope_guard([&]() {
             _host                 = saved_host;
             _remaining_call_depth = saved_remaining_call_depth;
+            _executing            = saved_executing;
 #if SYS_VM_HAS_AARCH64_JIT_BACKEND
             _timeout_flag = saved_timeout_flag;
 #endif
@@ -368,8 +391,19 @@ namespace sysio { namespace vm {
          _timeout_flag = active_timed_run_has_timed_out ? active_timed_run_has_timed_out : &never_timed_out;
 #endif
 
+         SYS_VM_ASSERT(func_index < _mod->jit_mod->get_imported_functions_size() + _mod->jit_mod->functions.size(),
+                       wasm_interpreter_exception, "cannot execute function, function not found");
+         // The arguments are checked before the call depth, as in the interpreter.
          const auto& ft = _mod->jit_mod->get_function_type(func_index);
          this->type_check_args(ft, std::forward<Args>(args)...); // args not modified by type_check_args
+         // The entry frame takes one level of the call depth, as in the interpreter. Called from a host function of an
+         // active run, the field holds the levels left to that host function's frame, its own included.
+         if (_executing) {
+            SYS_VM_ASSERT(_remaining_call_depth > 1, wasm_interpreter_exception, stack_overflow_message);
+            --_remaining_call_depth;
+         }
+         SYS_VM_ASSERT(_remaining_call_depth != 0, wasm_interpreter_exception, stack_overflow_message);
+         _executing = true;
          native_value result;
 
 #pragma GCC diagnostic push
@@ -384,6 +418,18 @@ namespace sysio { namespace vm {
                std::reverse(args_raw + 0, args_raw + sizeof...(Args));
                result = call_host_function(args_raw, func_index);
             } else {
+#if SYS_VM_HAS_AARCH64_JIT_BACKEND
+               // Generated code and the host functions it calls run in the default floating-point mode, as x86_64
+               // loads the default MXCSR; the caller's mode comes back however the run ends.
+               const uint64_t caller_fpcr = read_fpcr();
+               write_fpcr(default_fpcr);
+               auto restore_fpcr = scope_guard{ [caller_fpcr]() { write_fpcr(caller_fpcr); } };
+#elif SYS_VM_HAS_JIT_BACKEND && SYS_VM_TARGET_X86_64
+               // The entry trampoline loads the default MXCSR and restores the caller's when generated code returns; a
+               // trap leaves past that restore, so the caller's mode comes back here however the run ends.
+               const uint32_t caller_mxcsr = read_mxcsr();
+               auto           restore_mxcsr = scope_guard{ [caller_mxcsr]() { write_mxcsr(caller_mxcsr); } };
+#endif
                stack_allocator alt_stack(native_stack_bytes(sizeof...(Args)));
                using jit_fn_type =
                      std::conditional_t<sys_vm_has_aarch64_jit_backend, native_value (*)(void*, void*, native_value*),
@@ -521,9 +567,7 @@ namespace sysio { namespace vm {
          (void)arg_count; // The entry arguments stay on the caller's stack.
          return aarch64_native_stack_bytes(_mod->maximum_stack, _mod->maximum_param_count, call_levels);
 #else
-         return ((_mod->maximum_stack + 2 /*frame ptr + return ptr*/) * call_levels + arg_count +
-                 4 /* scratch space */) *
-                sizeof(native_value);
+         return x86_64_native_stack_bytes(_mod->maximum_stack, call_levels, arg_count);
 #endif
       }
 
@@ -539,6 +583,16 @@ namespace sysio { namespace vm {
       }
 
 #if SYS_VM_HAS_JIT_BACKEND && SYS_VM_TARGET_X86_64
+      /// Reads the SSE control and status register.
+      static uint32_t read_mxcsr() {
+         uint32_t value = 0;
+         asm volatile("stmxcsr %0" : "=m"(value));
+         return value;
+      }
+
+      /// Writes the SSE control and status register.
+      static void write_mxcsr(uint32_t value) { asm volatile("ldmxcsr %0" : : "m"(value)); }
+
       /* TODO abstract this and clean this up a bit, this really doesn't belong here */
       template <int Count>
       static native_value execute(native_value* data, native_value (*fun)(void*, void*), jit_execution_context* context,
@@ -626,6 +680,19 @@ namespace sysio { namespace vm {
          return result;
       }
 
+      /// FPCR for generated code: round to nearest, no flush-to-zero, alternate or default-NaN modes, traps disabled.
+      static constexpr uint64_t default_fpcr = 0;
+
+      /// Reads the floating-point control register.
+      static uint64_t read_fpcr() {
+         uint64_t value = 0;
+         asm volatile("mrs %0, fpcr" : "=r"(value));
+         return value;
+      }
+
+      /// Writes the floating-point control register.
+      static void write_fpcr(uint64_t value) { asm volatile("msr fpcr, %0" : : "r"(value)); }
+
       /// Timeout flag of a run outside any timed_run; never set.
       static inline const std::atomic<bool> never_timed_out{ false };
       static_assert(sizeof(std::atomic<bool>) == 1 && std::atomic<bool>::is_always_lock_free,
@@ -633,7 +700,11 @@ namespace sysio { namespace vm {
 #endif
 
       host_type* _host                 = nullptr;
+      /// Call-depth levels left. During a run, generated code and host functions see the levels left to the active
+      /// frame, its own included; the x86_64 JIT stores its counter here before each host call.
       uint32_t   _remaining_call_depth = 0;
+      /// True while execute() runs, so a call from a host function takes a level below the host function's frame.
+      bool       _executing            = false;
 #if SYS_VM_HAS_AARCH64_JIT_BACKEND
       /// Timeout flag of the timed_run executing this context's generated code, or `never_timed_out`.
       const std::atomic<bool>* _timeout_flag = &never_timed_out;
@@ -856,7 +927,7 @@ namespace sysio { namespace vm {
       template <typename Visitor, typename... Args>
       inline std::optional<operand_stack_elem> execute(host_type* host, Visitor&& visitor, uint32_t func_index,
                                                        Args&&... args) {
-         SYS_VM_ASSERT(func_index < std::numeric_limits<uint32_t>::max(), wasm_interpreter_exception,
+         SYS_VM_ASSERT(func_index < _mod->get_functions_total(), wasm_interpreter_exception,
                        "cannot execute function, function not found");
 
          auto last_last_op_index = _last_op_index;
