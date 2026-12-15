@@ -336,6 +336,8 @@ namespace sysio { namespace vm {
          }
       }
 
+      /// Runs `f` under watchdog `wd`. Once `wd` fires, the run ends with timeout_exception, whatever vm::exception
+      /// stopped it.
       template <typename Watchdog, typename F>
       inline void timed_run(Watchdog&& wd, F&& f) {
          if constexpr (sys_vm_has_aarch64_jit_backend && Impl::is_jit) {
@@ -387,7 +389,8 @@ namespace sysio { namespace vm {
                if (local_timed_run_has_timed_out.load(std::memory_order_acquire)) {
                   throw timeout_exception{ "execution timed out" };
                }
-            } catch (wasm_memory_exception&) {
+            } catch (vm::exception&) {
+               // Any trap observed once the run has timed out is reported as the timeout.
                if (local_timed_run_has_timed_out.load(std::memory_order_acquire)) {
                   throw timeout_exception{ "execution timed out" };
                } else {
@@ -434,7 +437,8 @@ namespace sysio { namespace vm {
                std::forward<F>(f)();
                if (timed_run_has_timed_out.load(std::memory_order_acquire))
                   throw timeout_exception{ "execution timed out" };
-            } catch (wasm_memory_exception&) {
+            } catch (vm::exception&) {
+               // Any trap observed once the run has timed out is reported as the timeout.
                if (timed_run_has_timed_out.load(std::memory_order_acquire)) {
                   throw timeout_exception{ "execution timed out" };
                } else {
