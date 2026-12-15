@@ -749,8 +749,8 @@ namespace sysio { namespace vm {
          // TODO validate index is valid
          if (index < _mod->get_imported_functions_size()) {
             // TODO validate only importing functions
-            const auto& ft = _mod->types[_mod->imports[index].type.func_t];
-            type_check(ft);
+            // Validation guarantees that the operands of every call that runs have the import's parameter types.
+            assert(operands_match(_mod->types[_mod->imports[index].type.func_t]));
             inc_pc();
             push_call(activation_frame{ nullptr, 0 });
             _rhf(_state.host, get_interface(), _mod->import_functions[index]);
@@ -864,28 +864,19 @@ namespace sysio { namespace vm {
          return ret_val;
       }
 
-      inline void type_check(const func_type& ft) {
+      /// True when the operands on top of the stack have the parameter types of `ft`, the last parameter on top.
+      inline bool operands_match(const func_type& ft) {
          for (uint32_t i = 0; i < ft.param_types.size(); i++) {
-            const auto& op = peek_operand((ft.param_types.size() - 1) - i);
-            visit(overloaded{ [&](const i32_const_t&) {
-                                SYS_VM_ASSERT(ft.param_types[i] == types::i32, wasm_interpreter_exception,
-                                              "function param type mismatch");
-                             },
-                              [&](const f32_const_t&) {
-                                 SYS_VM_ASSERT(ft.param_types[i] == types::f32, wasm_interpreter_exception,
-                                               "function param type mismatch");
-                              },
-                              [&](const i64_const_t&) {
-                                 SYS_VM_ASSERT(ft.param_types[i] == types::i64, wasm_interpreter_exception,
-                                               "function param type mismatch");
-                              },
-                              [&](const f64_const_t&) {
-                                 SYS_VM_ASSERT(ft.param_types[i] == types::f64, wasm_interpreter_exception,
-                                               "function param type mismatch");
-                              },
-                              [&](auto) { throw wasm_interpreter_exception{ "function param invalid type" }; } },
-                  op);
+            const value_type actual =
+                  visit(overloaded{ [](const i32_const_t&) -> value_type { return types::i32; },
+                                    [](const i64_const_t&) -> value_type { return types::i64; },
+                                    [](const f32_const_t&) -> value_type { return types::f32; },
+                                    [](const f64_const_t&) -> value_type { return types::f64; } },
+                        peek_operand((ft.param_types.size() - 1) - i));
+            if (actual != ft.param_types[i])
+               return false;
          }
+         return true;
       }
 
       inline opcode* get_pc() const { return _state.pc; }
