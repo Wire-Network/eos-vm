@@ -186,6 +186,8 @@ namespace sysio { namespace vm {
       guarded_vector<uint32_t> import_functions = { allocator, 0 };
       guarded_vector<uint32_t> type_aliases     = { allocator, 0 };
       guarded_vector<uint32_t> fast_functions   = { allocator, 0 };
+      /// Number of function imports, counted once when the import section is parsed.
+      uint32_t                 num_imported_functions = 0;
       uint64_t                 maximum_stack    = 0;
       /// Set only by the AArch64 JIT: the most parameters of any function it compiled or emitted a call to.
       uint64_t                 maximum_param_count = 0;
@@ -246,15 +248,15 @@ namespace sysio { namespace vm {
          std::vector<uint32_t>             type_aliases;
          /// Populated only by the AArch64 JIT for runtime call_indirect type checks.
          std::vector<uint32_t>             fast_functions;
+         /// Number of function imports, copied from the module.
+         uint32_t                          num_imported_functions = 0;
 
          auto& get_function_type(uint32_t index) const {
             if (index < get_imported_functions_size())
                return types[imports[index].type.func_t];
             return types[functions[index - get_imported_functions_size()]];
          }
-         uint32_t get_imported_functions_size() const {
-            return get_imported_functions_size_impl(imports);
-         }
+         uint32_t get_imported_functions_size() const { return num_imported_functions; }
       };
 
       // The memory storing module data for JIT
@@ -358,26 +360,19 @@ namespace sysio { namespace vm {
             jit_mod->import_functions.assign(import_functions.data(), import_functions.data() + import_functions.size());
          }
 
+         jit_mod->num_imported_functions = num_imported_functions;
       }
 
       void finalize() {
-         import_functions.resize(get_imported_functions_size());
+         import_functions.resize(num_imported_functions);
          allocator.finalize();
       }
-      uint32_t get_imported_functions_size() const {
-         return get_imported_functions_size_impl(imports);
-      }
-      template<typename Imports>
-      static uint32_t get_imported_functions_size_impl(const Imports& imports) {
+      uint32_t get_imported_functions_size() const { return num_imported_functions; }
+      /// Counts the function imports in `imports`.
+      static uint32_t count_imported_functions(const guarded_vector<import_entry>& imports) {
          uint32_t number_of_imports = 0;
-         const auto sz = imports.size();
-         // we don't want to use `imports[i]` or `imports.at(i)` since these do an unnecessary check
-         // `SYS_VM_ASSERT(i < _size)`. The check is unnecessary since we iterate from `0` to `_size`.
-         // So get the pointer to the first element and dereference it directly.
-         // ------------------------------------------------------------------------------------------------
-         const auto data = imports.data();
-         for (uint32_t i = 0; i < sz; i++) {
-            if (data[i].kind == external_kind::Function)
+         for (uint32_t i = 0; i < imports.size(); i++) {
+            if (imports[i].kind == external_kind::Function)
                number_of_imports++;
          }
          return number_of_imports;

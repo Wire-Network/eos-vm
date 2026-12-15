@@ -189,6 +189,7 @@ add_executable(unit_tests main.cpp
    branch_reach_tests.cpp
    fp_control_tests.cpp
    call_indirect_type_tests.cpp
+   import_count_tests.cpp
    unreachable_stack_tests.cpp
    runtime_parity_tests.cpp
    vector_tests.cpp)

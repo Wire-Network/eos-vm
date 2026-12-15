@@ -314,7 +314,10 @@ namespace sysio { namespace vm {
             switch (id) {
                case section_id::custom_section: parse_custom(code_ptr); break;
                case section_id::type_section: parse_section<section_id::type_section>(code_ptr, mod.types); break;
-               case section_id::import_section: parse_section<section_id::import_section>(code_ptr, mod.imports); break;
+               case section_id::import_section:
+                  parse_section<section_id::import_section>(code_ptr, mod.imports);
+                  mod.num_imported_functions = module::count_imported_functions(mod.imports);
+                  break;
                case section_id::function_section:
                   parse_section<section_id::function_section>(code_ptr, mod.functions);
                   mod.normalize_types();
