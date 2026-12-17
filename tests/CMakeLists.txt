@@ -193,6 +193,7 @@ add_executable(unit_tests main.cpp
    import_count_tests.cpp
    unreachable_stack_tests.cpp
    runtime_parity_tests.cpp
+   stack_switch_tests.cpp
    vector_tests.cpp)
 setup_vm_target(unit_tests)
 target_link_libraries(unit_tests sys-vm Catch2::Catch2)

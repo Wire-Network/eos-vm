@@ -28,6 +28,18 @@
 #   define SYS_VM_TARGET_APPLE 0
 #endif
 
+// 1 in AddressSanitizer builds, which must be told about every switch to a stack sys-vm or its embedder maps.
+#if defined(__SANITIZE_ADDRESS__)
+#   define SYS_VM_HAS_ADDRESS_SANITIZER 1
+#elif defined(__has_feature)
+#   if __has_feature(address_sanitizer)
+#      define SYS_VM_HAS_ADDRESS_SANITIZER 1
+#   endif
+#endif
+#ifndef SYS_VM_HAS_ADDRESS_SANITIZER
+#   define SYS_VM_HAS_ADDRESS_SANITIZER 0
+#endif
+
 #ifndef SYS_VM_ENABLE_AARCH64_JIT
 #   define SYS_VM_ENABLE_AARCH64_JIT (SYS_VM_TARGET_ARM64 && SYS_VM_TARGET_APPLE)
 #endif

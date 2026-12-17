@@ -4,6 +4,7 @@
 #include <sysio/vm/constants.hpp>
 #include <sysio/vm/exceptions.hpp>
 #include <sysio/vm/span.hpp>
+#include <sysio/vm/stack_switch.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -314,7 +315,7 @@ namespace sysio { namespace vm {
       /// An exception `f` throws is rethrown on the caller's stack. A `siglongjmp` out of `f` must target a
       /// `sigsetjmp` called inside `f`: glibc's fortified longjmp aborts on a jump down to another stack.
       /// While `f` runs on the mapped stack, stack_guard_range names its guard and the thread has an alternate signal
-      /// stack.
+      /// stack. In AddressSanitizer builds the switch is announced to ASan (see call_on_switched_stack).
       template <typename F>
       void run(F&& f) {
 #if SYS_VM_TARGET_X86_64 || SYS_VM_HAS_AARCH64_JIT_BACKEND
@@ -329,9 +330,9 @@ namespace sysio { namespace vm {
                   f();
                } catch (...) { error = std::current_exception(); }
             };
-            call_on_stack(
-                  static_cast<char*>(top()) - saved_sp_slot_size,
-                  [](void* data) { (*static_cast<decltype(guarded)*>(data))(); }, &guarded);
+            call_on_switched_stack(_ptr, _size, guarded, [this](stack_switch_entry entry, void* data) {
+               call_on_stack(static_cast<char*>(top()) - saved_sp_slot_size, entry, data);
+            });
             stack_guard_range = previous_guard_range;
             if (registered_signal_stack) {
                detail::signal_stack.release();
