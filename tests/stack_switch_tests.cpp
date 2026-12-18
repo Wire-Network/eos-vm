@@ -4,6 +4,7 @@
 #include <catch2/catch.hpp>
 
 #include <cstddef>
+#include <cstdint>
 #include <stdexcept>
 
 #if SYS_VM_HAS_ADDRESS_SANITIZER
@@ -21,8 +22,9 @@ constexpr std::size_t probe_bytes = 64;
 
 /// What probe() saw on the stack it ran on.
 struct probe_result {
-   const char* frame        = nullptr; ///< An address in the probe's frame.
-   bool        asan_cleared = false;   ///< In ASan builds: whether a no-return call cleared poison in that frame.
+   std::uintptr_t frame         = 0;     ///< An address in the probe's frame, taken while the frame was live.
+   bool           asan_poisoned = false; ///< In ASan builds: whether poisoning that frame took effect.
+   bool           asan_cleared  = false; ///< In ASan builds: whether a no-return call then cleared the poison.
 };
 
 /// Poisons part of its own frame, as the redzones of the frames a siglongjmp jumps over are, then makes the call
@@ -31,12 +33,14 @@ struct probe_result {
 /// stays.
 ///
 /// Not instrumented, so `frame_bytes` is on the real stack: ASan's stack-use-after-return detection would otherwise
-/// place it on a heap-allocated fake stack, which no stack cleanup touches.
+/// place it on a heap-allocated fake stack, which no stack cleanup touches. Whether the poisoning took effect is
+/// recorded too: with ASan's `allow_user_poisoning=0` it does nothing, and the cleanup check would pass vacuously.
 [[gnu::noinline, gnu::no_sanitize_address]] probe_result probe() {
    alignas(16) char frame_bytes[probe_bytes];
-   probe_result     result{ frame_bytes };
+   probe_result     result{ reinterpret_cast<std::uintptr_t>(frame_bytes) };
 #if SYS_VM_HAS_ADDRESS_SANITIZER
    __asan_poison_memory_region(frame_bytes, sizeof(frame_bytes));
+   result.asan_poisoned = __asan_region_is_poisoned(frame_bytes, sizeof(frame_bytes)) != nullptr;
    __asan_handle_no_return();
    result.asan_cleared = __asan_region_is_poisoned(frame_bytes, sizeof(frame_bytes)) == nullptr;
    __asan_unpoison_memory_region(frame_bytes, sizeof(frame_bytes));
@@ -45,9 +49,9 @@ struct probe_result {
 }
 
 /// Whether `address` lies in the `size` bytes below `top`.
-bool on_stack(const char* address, const void* top, std::size_t size) {
-   const char* const top_byte = static_cast<const char*>(top);
-   return address < top_byte && address >= top_byte - size;
+bool on_stack(std::uintptr_t address, const void* top, std::size_t size) {
+   const auto top_address = reinterpret_cast<std::uintptr_t>(top);
+   return address < top_address && address >= top_address - size;
 }
 
 } // namespace
@@ -55,8 +59,9 @@ bool on_stack(const char* address, const void* top, std::size_t size) {
 // The probe on the thread's own stack, where ASan always knows the bounds: a failure below is the stack switch's.
 TEST_CASE("A no-return call cleans the thread's own stack", "[stack_switch]") {
    const probe_result result = probe();
-   CHECK(result.frame != nullptr);
+   CHECK(result.frame != 0);
 #if SYS_VM_HAS_ADDRESS_SANITIZER
+   REQUIRE(result.asan_poisoned);
    CHECK(result.asan_cleared);
 #endif
 }
@@ -70,6 +75,7 @@ TEST_CASE("stack_allocator runs a callable on its stack and announces the switch
    stack.run([&] { result = probe(); });
    CHECK(on_stack(result.frame, stack.top(), mapped_stack_bytes));
 #   if SYS_VM_HAS_ADDRESS_SANITIZER
+   REQUIRE(result.asan_poisoned);
    CHECK(result.asan_cleared);
 #   endif
 }
@@ -82,6 +88,7 @@ TEST_CASE("stack_allocator rethrows on the caller's stack and can switch again",
    stack.run([&] { result = probe(); });
    CHECK(on_stack(result.frame, stack.top(), mapped_stack_bytes));
 #   if SYS_VM_HAS_ADDRESS_SANITIZER
+   REQUIRE(result.asan_poisoned);
    CHECK(result.asan_cleared);
 #   endif
 }
