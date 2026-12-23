@@ -71,6 +71,46 @@ std::vector<uint8_t> constant(uint8_t type, uint64_t bits) {
    }
 }
 
+/// A float operation, the raw bits of its operands, and the NaN bits it returns.
+struct nan_case {
+   const char*           name;
+   uint8_t               op;
+   uint8_t               operand_type;
+   uint8_t               result_type;
+   std::vector<uint64_t> operands;
+   uint64_t              expected;
+};
+
+/// Invalid operations, which return the default NaN, and operations on NaN operands, which return the first operand
+/// quieted.
+std::vector<nan_case> nan_cases() {
+   using O = opcodes;
+   constexpr uint64_t f32_inf         = 0x7f800000u;
+   constexpr uint64_t f32_minus_one   = 0xbf800000u;
+   constexpr uint64_t f32_default_nan = 0xffc00000u;
+   constexpr uint64_t f64_inf         = 0x7ff0000000000000ull;
+   constexpr uint64_t f64_minus_one   = 0xbff0000000000000ull;
+   constexpr uint64_t f64_default_nan = 0xfff8000000000000ull;
+   return {
+      { "f32 0/0", O::f32_div, types::f32, types::f32, { 0, 0 }, f32_default_nan },
+      { "f32 inf-inf", O::f32_sub, types::f32, types::f32, { f32_inf, f32_inf }, f32_default_nan },
+      { "f32 0*inf", O::f32_mul, types::f32, types::f32, { 0, f32_inf }, f32_default_nan },
+      { "f32 sqrt(-1)", O::f32_sqrt, types::f32, types::f32, { f32_minus_one }, f32_default_nan },
+      { "f32 quiet+signaling", O::f32_add, types::f32, types::f32, { 0x7fc00001u, 0x7f800002u }, 0x7fc00001u },
+      { "f32 signaling+quiet", O::f32_add, types::f32, types::f32, { 0x7f800001u, 0x7fc00002u }, 0x7fc00001u },
+      { "f64 0/0", O::f64_div, types::f64, types::f64, { 0, 0 }, f64_default_nan },
+      { "f64 inf-inf", O::f64_sub, types::f64, types::f64, { f64_inf, f64_inf }, f64_default_nan },
+      { "f64 0*inf", O::f64_mul, types::f64, types::f64, { 0, f64_inf }, f64_default_nan },
+      { "f64 sqrt(-1)", O::f64_sqrt, types::f64, types::f64, { f64_minus_one }, f64_default_nan },
+      { "f64 quiet+signaling", O::f64_add, types::f64, types::f64, { 0x7ff8000000000001ull, 0x7ff0000000000002ull },
+        0x7ff8000000000001ull },
+      { "f64 signaling+quiet", O::f64_add, types::f64, types::f64, { 0x7ff0000000000001ull, 0x7ff8000000000002ull },
+        0x7ff8000000000001ull },
+      { "f64.promote/f32", O::f64_promote_f32, types::f32, types::f64, { 0x7f800001u }, 0x7ff8000020000000ull },
+      { "f32.demote/f64", O::f32_demote_f64, types::f64, types::f32, { 0xfff0000020000000ull }, 0xffc00001u },
+   };
+}
+
 /// Pages of linear memory that reach the address 2^31 used by the large-offset stores.
 constexpr uint32_t large_offset_pages = 32769;
 /// A static offset with the top bit of its 32 bits set.
@@ -124,6 +164,25 @@ BACKEND_TEST_CASE("Stores with a static offset of 2^31 store their value", "[run
    wasm_allocator                    large_memory;
    backend<std::nullptr_t, TestType> bkend(wasm, &large_memory);
    for (const store_case& c : store_cases()) {
+      INFO(c.name);
+      CHECK(raw_bits(bkend.call_with_return("env", c.name)) == c.expected);
+   }
+}
+
+BACKEND_TEST_CASE("Float operations return the same NaN bits on every backend and architecture", "[runtime_parity]") {
+   wmb::module_spec mod;
+   for (const nan_case& c : nan_cases()) {
+      mod.types.push_back({ {}, c.result_type });
+      std::vector<uint8_t> body;
+      for (uint64_t bits : c.operands) body = wmb::concat({ body, constant(c.operand_type, bits) });
+      mod.functions.push_back({ static_cast<uint32_t>(mod.types.size() - 1), {},
+                                wmb::concat({ body, { c.op, opcodes::end } }) });
+      mod.exports.push_back({ c.name, static_cast<uint32_t>(mod.functions.size() - 1) });
+   }
+   std::vector<uint8_t> wasm = wmb::build(mod);
+
+   backend<std::nullptr_t, TestType> bkend(wasm, &wa);
+   for (const nan_case& c : nan_cases()) {
       INFO(c.name);
       CHECK(raw_bits(bkend.call_with_return("env", c.name)) == c.expected);
    }
