@@ -68,6 +68,10 @@ add_library(sys-vm INTERFACE)
 if(ENABLE_SOFTFLOAT)
    target_compile_definitions(sys-vm INTERFACE -DSYS_VM_SOFTFLOAT)
    target_link_libraries(sys-vm INTERFACE softfloat::softfloat)
+   # The float16_t, float32_t and float64_t aliases of softfloat_types.h conflict with those of arm_neon.h.
+   if((APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux") AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|ARM64|aarch64")
+      target_compile_definitions(sys-vm INTERFACE SOFTFLOAT_DISABLE_LEGACY_TYPE_ALIASES)
+   endif()
 endif()
 
 # SYS_VM: ignore the C++17 register warning until clean up

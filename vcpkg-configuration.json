@@ -9,8 +9,8 @@
     {
       "kind": "git",
       "repository": "https://github.com/wire-network/wire-vcpkg-registry",
-      "baseline": "270e23ca7cbbf0dc7f2576126d33485163a5e364",
-      "reference": "270e23ca7cbbf0dc7f2576126d33485163a5e364",
+      "baseline": "8c0c6288f5223d06ff8ef90c12673a4c5c2253f7",
+      "reference": "8c0c6288f5223d06ff8ef90c12673a4c5c2253f7",
       "packages": [
         "softfloat"
       ]

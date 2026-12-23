@@ -2,6 +2,11 @@
 #include <catch2/catch.hpp>
 #include <sysio/vm/backend.hpp>
 
+#if defined(__aarch64__)
+// Used by nothing here: it must compile next to the softfloat headers.
+#   include <arm_neon.h>
+#endif
+
 using namespace sysio::vm;
 
 extern wasm_allocator wa;
