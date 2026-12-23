@@ -9,6 +9,8 @@
 #include <fstream>
 #include <limits>
 #include <pthread.h>
+#include <sstream>
+#include <string>
 #include <sys/resource.h>
 #include <unistd.h>
 
@@ -218,6 +220,42 @@ TEST_CASE("Testing JIT code copy, disable, and re-enable", "[growable_allocator]
    SUCCEED("No native code stub is defined for this architecture");
 #endif
 }
+
+#if defined(__linux__) && defined(__x86_64__)
+/// The permissions /proc/self/maps lists for the mapping that holds `address`, such as "r-xp"; empty if there is none.
+static std::string mapping_permissions(const void* address) {
+   std::ifstream maps("/proc/self/maps");
+   std::string   line;
+   while (std::getline(maps, line)) {
+      std::istringstream fields(line);
+      std::uintptr_t     begin = 0;
+      std::uintptr_t     end   = 0;
+      char               dash  = 0;
+      std::string        permissions;
+      fields >> std::hex >> begin >> dash >> end >> permissions;
+      const std::uintptr_t target = reinterpret_cast<std::uintptr_t>(address);
+      if (target >= begin && target < end)
+         return permissions;
+   }
+   return {};
+}
+
+TEST_CASE("JIT code pages are readable and executable, also after being disabled", "[growable_allocator]") {
+   growable_allocator alloc;
+   alloc.use_fixed_memory(4096);
+
+   void* code_base = alloc.start_code();
+   auto* code      = alloc.alloc<unsigned char>(sizeof(return_42_code));
+   std::memcpy(code, return_42_code, sizeof(return_42_code));
+   alloc.end_code<true>(code_base);
+
+   CHECK(mapping_permissions(alloc.get_code_start()) == "r-xp");
+   REQUIRE(alloc.disable_code());
+   CHECK(mapping_permissions(alloc.get_code_start()) == "---p");
+   REQUIRE(alloc.enable_code(true));
+   CHECK(mapping_permissions(alloc.get_code_start()) == "r-xp");
+}
+#endif
 
 TEST_CASE("Destroying disabled JIT code re-enables pages before returning them to the allocator pool",
           "[growable_allocator]") {

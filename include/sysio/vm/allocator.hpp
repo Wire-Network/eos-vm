@@ -64,12 +64,13 @@ namespace sysio { namespace vm {
 #endif
       }
 
-      /// Returns the executable protection used by non-Apple JIT pages after code emission.
+      /// Returns the protection of JIT pages after code emission. They stay readable:
+      /// jit_execution_context::backtrace() reads the instruction a profiling signal interrupted.
       inline int executable_code_protection() {
 #if defined(__APPLE__) && defined(__aarch64__)
          return PROT_READ | PROT_WRITE | PROT_EXEC;
 #else
-         return PROT_EXEC;
+         return PROT_READ | PROT_EXEC;
 #endif
       }
 
