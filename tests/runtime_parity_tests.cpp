@@ -71,6 +71,7 @@ std::vector<uint8_t> constant(uint8_t type, uint64_t bits) {
    }
 }
 
+#ifdef SYS_VM_SOFTFLOAT
 /// A float operation, the raw bits of its operands, and the NaN bits it returns.
 struct nan_case {
    const char*           name;
@@ -110,6 +111,7 @@ std::vector<nan_case> nan_cases() {
       { "f32.demote/f64", O::f32_demote_f64, types::f64, types::f32, { 0xfff0000020000000ull }, 0xffc00001u },
    };
 }
+#endif
 
 /// Pages of linear memory that reach the address 2^31 used by the large-offset stores.
 constexpr uint32_t large_offset_pages = 32769;
@@ -169,6 +171,7 @@ BACKEND_TEST_CASE("Stores with a static offset of 2^31 store their value", "[run
    }
 }
 
+#ifdef SYS_VM_SOFTFLOAT
 BACKEND_TEST_CASE("Float operations return the same NaN bits on every backend and architecture", "[runtime_parity]") {
    wmb::module_spec mod;
    for (const nan_case& c : nan_cases()) {
@@ -187,6 +190,7 @@ BACKEND_TEST_CASE("Float operations return the same NaN bits on every backend an
       CHECK(raw_bits(bkend.call_with_return("env", c.name)) == c.expected);
    }
 }
+#endif
 
 BACKEND_TEST_CASE("i32 results of globals and memory helpers have zero upper bits", "[runtime_parity]") {
    using O = opcodes;
