@@ -64,12 +64,13 @@ namespace sysio { namespace vm {
 #endif
       }
 
-      /// Returns the executable protection used by non-Apple JIT pages after code emission.
+      /// Returns the protection of JIT pages after code emission. They stay readable:
+      /// jit_execution_context::backtrace() reads the instruction a profiling signal interrupted.
       inline int executable_code_protection() {
 #if defined(__APPLE__) && defined(__aarch64__)
          return PROT_READ | PROT_WRITE | PROT_EXEC;
 #else
-         return PROT_EXEC;
+         return PROT_READ | PROT_EXEC;
 #endif
       }
 
@@ -536,7 +537,7 @@ namespace sysio { namespace vm {
 
       blocks_by_size_t::iterator allocate_segment(std::size_t min_size) {
          std::size_t size = std::max(min_size, segment_size);
-         // Apple Silicon requires MAP_JIT at mapping creation time; other platforms keep the existing RW-to-X flow.
+         // Apple Silicon requires MAP_JIT at mapping creation time; other platforms keep the existing RW-to-RX flow.
          void* base = mmap(nullptr, size, detail::jit_segment_protection(), detail::jit_segment_flags(), -1, 0);
          SYS_VM_ASSERT(base != MAP_FAILED, wasm_bad_alloc, "failed to allocate jit segment");
          segment s{ base, size };
